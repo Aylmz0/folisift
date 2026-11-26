@@ -504,11 +504,14 @@ source_scope: "PD2:section:3.4"
 ```
 
 Every page in the scope must be cited at least once with `[PD2, s. 27]` or
-`[PD2, s. 26–29]`. English decks may use `p.`; Turkish decks use `s.`. A
-`section:` entry expands to the heading's page through the page before the next
-non-descendant heading, or to the source end. A reference outside the scope, an
-unknown source, an unknown section or an uncited page fails the build. This is
-page-level coverage, not a claim that every claim in a sentence is verified.
+`[PD2, s. 26–29]` when `source_scope_mode: "page-citations"` is set. English
+decks may use `p.`; Turkish decks use `s.`. With `source_scope_mode:
+"declaration"` the declared range is only an intent: uncited pages are allowed,
+but zero citations still fail and no full page coverage is claimed. A missing
+mode keeps the strict legacy behavior. The generated scope sentence is not
+citation evidence. A `section:` entry expands to the heading's page through the
+page before the next non-descendant heading, or to the source end. A reference
+outside the scope, an unknown source or an unknown section fails the build.
 
 ## 10. QUALITY GATE CHECKLIST
 

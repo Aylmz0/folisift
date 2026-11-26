@@ -8,7 +8,14 @@
 - `label_lines` is the preferred multiline label; escaped `\n` also renders.
 - `class_styles` + `node_meta.class` colour legal outcome branches; `grid` builds matrix containers; `vars` avoids repeated literals; local `imports` are under data/d2.
 - Node/group `width`/`height` and spec-level `width`/`max_height`/`fit` are validated, not ignored.
-- `allow_page_span` is required when the geometric fit exceeds one page.
+- `allow_page_span` is rejected: there is no real multipage placement. Split
+  the diagram instead; a warning cannot bypass the fit contract.
+- `diagram fit` reports `suggested_width_percent` and effective font size
+  without mutating the spec. Effective text must stay at or above 6.5 pt and
+  inside the Markdown 50–100% width range; otherwise split the diagram.
+- Labels escape `$` as `\$` before D2 generation. Restyle invalidates diagram
+  manifests by theme digest and returns `diagram build --guide <slug> --all`;
+  it never executes D2.
 - Sketch rendering is opt-in and off by default for legal/medical guides.
 - No decorative images, stock photos or AI illustrations.
 - Every diagram needs a takeaway caption, an alt text and provenance.

@@ -835,6 +835,27 @@ change a palette or font pairing only in its library file. A guide-specific
 visual change belongs in the guide only when it carries meaning; otherwise it
 is a design-system change and needs an ADR (ADR-0002, ADR-0007, ADR-0012).
 
+## V6 workflow additions
+
+- `folisift guide-plan --guide <slug> --action plan` writes the derived
+  `data/guide-plan.json`. Frontmatter owns `source_scope` and
+  `source_scope_mode`; `declaration` is not page-by-page proof, while
+  `page-citations` requires at least one citation. `--action review` persists a
+  human source-page selection in `data/guide-plan.review.json`.
+- `folisift visual audit --guide <slug> --action plan|seed|apply|review` and MCP
+  `visual_audit` plan one review per expected page and per core/table candidate.
+  The seed is a draft; only explicit reviewer/reason/timestamp decisions make
+  candidate reviews reviewed. Seed never runs D2 or materializes assets.
+- `::: table groups="1=Label;5=Label"` inserts one full-width tinted group row
+  before data rows 1 and 5. Indices are 1-based, ranges are unsupported,
+  separators escape as `\;` and `\=`, and `kind="facts"` rejects groups.
+- `::: pagebreak` is a one-line directive; a following `:::` is an error.
+- Local OCR is CLI-only: `folisift visual read ... --ocr` writes a gitignored
+  sidecar after verifying `tur.traineddata`. MCP reads sidecars only; all
+  numbers, dates and units remain `manual_review:true`.
+- `build --check --all-gates` reports every independent gate, keeps the official
+  PDF untouched on failure and returns a draft path for inspection.
+
 ## Checklist
 
 - [ ] All source PDFs are under `sources/` and not committed.
