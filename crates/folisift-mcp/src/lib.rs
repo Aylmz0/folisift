@@ -768,6 +768,9 @@ impl FolisiftServer {
             .filter(|path| path.exists())
             .map(|path| path.display().to_string());
         let inventory_present = inventory_path.is_some();
+        let scope_mode =
+            folisift_parse::guide_plan::frontmatter_value(&markdown, "source_scope_mode");
+        let plan_state = folisift_build::plan_state(&guide, &markdown, Some(&inventory));
         let metrics =
             folisift_core::guide_metrics(&markdown, &guide.style().structure, guide.sources.len());
         Ok(Json(json!({
@@ -785,6 +788,13 @@ impl FolisiftServer {
             "coverage": guide.coverage.as_ref().map(|path| path.display().to_string()),
             "coverage_source": coverage_source,
             "coverage_warning": coverage_warning,
+            "source_scope_mode": scope_mode,
+            "source_scope_mode_hint": source_scope_mode_hint(&markdown),
+            "guide_plan": {
+                "present": plan_state.present,
+                "fresh": plan_state.fresh,
+                "hint": plan_state.warning,
+            },
             "guide_kind": metrics.guide_kind,
             "case_count": metrics.case_count,
             "content_words": metrics.content_words,
@@ -2055,7 +2065,8 @@ impl FolisiftServer {
                 })
             })
             .collect::<Vec<_>>();
-        if !was_existing || !guide.content.exists() {
+        let skeleton_written = !was_existing || !guide.content.exists();
+        if skeleton_written {
             std::fs::write(
                 &guide.content,
                 skeleton_markdown(
@@ -2105,6 +2116,10 @@ impl FolisiftServer {
                 }));
             }
         }
+        let current_markdown = std::fs::read_to_string(&guide.content).unwrap_or_default();
+        let (plan_report, visual_created) =
+            prepare_derived_artifacts(&guide, &inventory, &current_markdown, &style.structure)?;
+        let visual_path = guide.visual_audit();
         let outline_items = canonical_outline
             .items
             .iter()
@@ -2173,8 +2188,12 @@ impl FolisiftServer {
                 "prompt_fragment": style_prompt_fragment(&style),
                 "profiles": profiles,
                 "visual_targets": visual_targets,
-                "visual_audit": guide.visual_audit().display().to_string(),
+                "visual_audit": visual_path.display().to_string(),
+                "visual_audit_created": visual_created,
+                "visual_audit_schema": folisift_parse::VISUAL_AUDIT_SCHEMA_VERSION,
                 "visual_audit_template": visual_template,
+                "guide_plan": plan_report,
+                "content_preserved": !skeleton_written,
                 "block_dir": guide.dir.join("data/blocks").display().to_string(),
                 "layout": layout_summaries,
                 "links": {
@@ -5409,6 +5428,75 @@ fn target_pages_for(intent: Option<&str>, requested: Option<String>) -> Option<S
     })
 }
 
+/// Missing mode is treated as strict `page-citations`; guide_status reports
+/// the exact migration so hosts can add the declaration explicitly.
+/// Write the derived artifacts owned by preparation. Host prose and existing
+/// visual decisions are never touched; a stale plan is only reported.
+fn prepare_derived_artifacts(
+    guide: &Guide,
+    inventory: &Inventory,
+    markdown: &str,
+    structure: &str,
+) -> Result<(Value, bool), String> {
+    let plan_state = folisift_build::plan_state(guide, markdown, Some(inventory));
+    let plan_report = if plan_state.present {
+        json!({
+            "path": plan_state.path.display().to_string(),
+            "written": false,
+            "stale": !plan_state.fresh,
+            "hint": plan_state.warning,
+        })
+    } else {
+        match folisift_parse::guide_plan::build_guide_plan(
+            &guide.slug,
+            structure,
+            inventory,
+            markdown,
+            &guide.dir.join("config.json"),
+        ) {
+            Ok(plan) => {
+                let report = json!({
+                    "path": plan_state.path.display().to_string(),
+                    "written": true,
+                    "stale": false,
+                    "source_scope": plan.source_scope,
+                    "source_scope_mode": plan.source_scope_mode,
+                    "todos": plan.todos.len(),
+                });
+                plan.write(&plan_state.path)
+                    .map_err(|error| error.to_string())?;
+                report
+            }
+            Err(error) => json!({
+                "path": plan_state.path.display().to_string(),
+                "written": false,
+                "stale": false,
+                "error": error.to_string(),
+            }),
+        }
+    };
+    let visual_path = guide.visual_audit();
+    let visual_created = if visual_path.is_file() {
+        false
+    } else {
+        let empty =
+            VisualAudit::load_or_default(&visual_path).map_err(|error| error.to_string())?;
+        empty
+            .save(&visual_path)
+            .map_err(|error| error.to_string())?;
+        true
+    };
+    Ok((plan_report, visual_created))
+}
+
+fn source_scope_mode_hint(markdown: &str) -> Option<&'static str> {
+    folisift_parse::guide_plan::frontmatter_value(markdown, "source_scope_mode")
+        .is_none()
+        .then_some(
+            "add source_scope_mode: \"declaration\" (or \"page-citations\") to guide.md frontmatter; a missing mode is treated as page-citations",
+        )
+}
+
 fn genre_checklist(structure: &str) -> Vec<&'static str> {
     match structure {
         "revision-sheet" => vec![
@@ -6702,8 +6790,8 @@ mod tests {
     use super::{
         AUTHORING_SPEC, DESIGN_SYSTEM, DIAGRAM_RULES, OutputOptions, SERVER_INSTRUCTIONS,
         citation_snippet, citation_summary, content_stats, effective_read_chars, is_loopback,
-        section_not_found, shape_response, shrink_to_budget, suggested_page_range,
-        sync_returned_pages, verify_claim,
+        prepare_derived_artifacts, section_not_found, shape_response, shrink_to_budget,
+        source_scope_mode_hint, suggested_page_range, sync_returned_pages, verify_claim,
     };
     use folisift_core::StyleProfile;
     use folisift_parse::{CanonicalSection, Heading, Inventory, SourceInventory, Totals};
@@ -6741,6 +6829,85 @@ mod tests {
                 low_text_pages: low_text,
             },
         }
+    }
+
+    fn prepare_fixture(root: &std::path::Path, markdown: &str) -> folisift_core::Guide {
+        let workspace = folisift_core::Workspace::open(root).expect("workspace");
+        let dir = root.join("guides/demo");
+        std::fs::create_dir_all(dir.join("data")).expect("guide dir");
+        std::fs::create_dir_all(root.join("sources")).expect("sources dir");
+        std::fs::write(root.join("sources/PD0.pdf"), b"%PDF fixture").expect("source");
+        let config = serde_json::json!({
+            "schema_version": 3,
+            "slug": "demo",
+            "title": "Demo",
+            "language": "tr",
+            "content": "guide.md",
+            "output": "../../output/demo.pdf",
+            "sources": ["../../sources/PD0.pdf"],
+            "inventory": "data/inventory.json",
+            "theme": "paper",
+            "style": { "structure": "revision-sheet", "language": "tr" },
+            "style_rationale": "fixture",
+        });
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&config).expect("config"),
+        )
+        .expect("write config");
+        std::fs::write(dir.join("guide.md"), markdown).expect("write guide");
+        folisift_core::Guide::load(&workspace, "demo").expect("load guide")
+    }
+
+    #[test]
+    fn prepare_writes_derived_artifacts_and_preserves_host_content() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let markdown = "---\ntitle: Demo\nsource_scope: \"PD0:1-10\"\nsource_scope_mode: declaration\n---\n\n<!-- audit -->\n## Kapsam\n\n<!-- TODO: source=PD0 section=kapsam page=1 -->\n";
+        let guide = prepare_fixture(root.path(), markdown);
+        let inv = inventory(10, 0, 0);
+        let (first, created) =
+            prepare_derived_artifacts(&guide, &inv, markdown, "revision-sheet").expect("prepare");
+        assert_eq!(first["written"], true, "{first}");
+        assert_eq!(first["stale"], false, "{first}");
+        assert!(created);
+        let visual_path = guide.visual_audit();
+        let visual: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&visual_path).expect("visual")).expect("json");
+        assert_eq!(
+            visual["schema_version"],
+            folisift_parse::VISUAL_AUDIT_SCHEMA_VERSION
+        );
+        assert_eq!(visual["source_pages"].as_array().map(Vec::len), Some(0));
+        assert_eq!(
+            visual["candidate_reviews"].as_array().map(Vec::len),
+            Some(0)
+        );
+
+        let host_visual = b"{\n  \"schema_version\": 2,\n  \"source_pages\": [],\n  \"candidate_reviews\": []\n}\n";
+        std::fs::write(&visual_path, host_visual).expect("host visual");
+        let host_markdown = format!("{markdown}\nHost prose.\n");
+        std::fs::write(&guide.content, &host_markdown).expect("host guide");
+        let (second, created_again) =
+            prepare_derived_artifacts(&guide, &inv, &host_markdown, "revision-sheet")
+                .expect("prepare again");
+        assert_eq!(second["written"], false, "{second}");
+        assert_eq!(second["stale"], true, "{second}");
+        assert!(!created_again);
+        assert_eq!(std::fs::read(&visual_path).expect("visual"), host_visual);
+        assert_eq!(
+            std::fs::read_to_string(&guide.content).expect("guide"),
+            host_markdown
+        );
+    }
+
+    #[test]
+    fn guide_status_reports_missing_scope_mode_migration() {
+        let missing = "---\ntitle: Test\nsource_scope: \"PD2:26-29\"\n---\nbody\n";
+        let hint = source_scope_mode_hint(missing).expect("migration hint");
+        assert!(hint.contains("source_scope_mode"));
+        assert!(hint.contains("page-citations"));
+        let declared = "---\nsource_scope_mode: declaration\n---\nbody\n";
+        assert!(source_scope_mode_hint(declared).is_none());
     }
 
     #[test]
@@ -7058,8 +7225,12 @@ mod tests {
         let outline = folisift_parse::Outline::build(&inventory, &[]);
         let body = super::skeleton_markdown("Demo", "tr", "irac", &inventory, &outline);
         assert!(body.contains("sources: [is-hukuku]"), "{body}");
-        assert!(body.contains("[is-hukuku, s. 1]"), "{body}");
+        assert!(
+            body.contains("<!-- TODO: source=is-hukuku section=case-1-sorun page=0 -->"),
+            "{body}"
+        );
         assert!(!body.contains("[PD0"), "{body}");
+        assert!(!body.contains("[is-hukuku, s."), "{body}");
     }
 
     #[test]

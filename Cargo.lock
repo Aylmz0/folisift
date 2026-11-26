@@ -1433,6 +1433,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 name = "folisift-build"
 version = "0.27.0"
 dependencies = [
+ "blake3",
  "folisift-core",
  "folisift-parse",
  "folisift-render",
@@ -1504,6 +1505,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "unicode-normalization",
 ]
