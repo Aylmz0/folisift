@@ -83,12 +83,16 @@ pub use text::LOW_TEXT_THRESHOLD;
 pub use visual::{VisualPage, VisualReport, compare_pdfs};
 pub use visual_assets::{CropAsset, NativeAsset, crop_from_bbox, extract_native, render_crop};
 pub use visual_audit::{
-    DECISIONS as VISUAL_DECISIONS, VISUAL_AUDIT_SCHEMA_VERSION, VisualAudit, VisualEntry,
-    VisualReport as GuideVisualReport,
+    CandidateReview, DECISIONS as VISUAL_DECISIONS, LEGACY_VISUAL_AUDIT_SCHEMA_VERSION,
+    VISUAL_AUDIT_SCHEMA_VERSION, VisualAudit, VisualAuditLoad, VisualAuditMigration,
+    VisualAuditWriteReport, VisualEntry, VisualReport as GuideVisualReport,
 };
 pub use visual_candidates::{
-    CANDIDATE_MANIFEST_SCHEMA_VERSION, CandidateCounts, CandidateManifest, CandidateReport,
-    CandidateSource, SCORER_VERSION as VISUAL_SCORER_VERSION, VisualCandidate, collect_candidates,
+    CANDIDATE_INDEX_PATH, CANDIDATE_MANIFEST_SCHEMA_VERSION, CANDIDATE_STORAGE_DIR,
+    CandidateCounts, CandidateIndexRebuildReport, CandidateIndexStatus, CandidateManifest,
+    CandidateReport, CandidateSource, CandidateStorage, CandidateStoreSnapshot,
+    CandidateWriteReport, SCORER_VERSION as VISUAL_SCORER_VERSION, VisualCandidate,
+    candidate_manifest_filename, collect_candidates,
 };
 pub use visual_quality::QualityReport;
 pub use visual_workflow::{

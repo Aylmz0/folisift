@@ -6,19 +6,24 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use folisift_core::artifact_lock::{ArtifactLock, atomic_write};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{Error, Result, io};
 use crate::inventory::Inventory;
+use crate::layout::Rect;
 use crate::visual_candidates::{
-    CANDIDATE_MANIFEST_SCHEMA_VERSION, CandidateManifest, SCORER_VERSION,
+    CANDIDATE_INDEX_PATH, CANDIDATE_MANIFEST_SCHEMA_VERSION, CANDIDATE_STORAGE_DIR,
+    CandidateIndexStatus, CandidateManifest, CandidateStorage, SCORER_VERSION,
 };
 use crate::visual_quality::{QualityReport, inspect};
 
-pub const VISUAL_AUDIT_SCHEMA_VERSION: u32 = 1;
+pub const VISUAL_AUDIT_SCHEMA_VERSION: u32 = 2;
+pub const LEGACY_VISUAL_AUDIT_SCHEMA_VERSION: u32 = 1;
 pub const DECISIONS: &[&str] = &[
     "redraw",
     "redraw_figure",
@@ -39,6 +44,8 @@ pub struct VisualAudit {
     pub schema_version: u32,
     #[serde(default)]
     pub source_pages: Vec<VisualEntry>,
+    #[serde(default)]
+    pub candidate_reviews: Vec<CandidateReview>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -98,6 +105,151 @@ pub struct VisualEntry {
     pub notes: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Candidate-level provenance is separate from the page disposition. Schema 2
+/// can therefore require one review for every core/table candidate without
+/// pretending that one page-level decision reviewed every visual on that page.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CandidateReview {
+    pub source: String,
+    pub page: usize,
+    pub candidate_id: String,
+    pub bbox: Rect,
+    pub reconstruction: String,
+    pub suggested_decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    pub reason: String,
+    #[serde(default = "default_candidate_origin")]
+    pub origin: String,
+    #[serde(default)]
+    pub reviewed: bool,
+    #[serde(default = "default_pending_status")]
+    pub review_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_digest: Option<String>,
+    #[serde(default = "default_candidate_scope")]
+    pub candidate_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityReport>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VisualAuditMigration {
+    pub from_schema: u32,
+    pub to_schema: u32,
+    pub migrated_entries: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualAuditLoad {
+    pub audit: VisualAudit,
+    pub migration: Option<VisualAuditMigration>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct VisualAuditWriteReport {
+    pub migration: Option<VisualAuditMigration>,
+    pub backup_path: Option<PathBuf>,
+}
+
+impl VisualEntry {
+    pub fn origin(&self) -> Option<&str> {
+        self.extra.get("origin").and_then(Value::as_str)
+    }
+
+    pub fn reviewed(&self) -> bool {
+        self.extra
+            .get("reviewed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn review_status(&self) -> Option<&str> {
+        self.extra.get("review_status").and_then(Value::as_str)
+    }
+
+    pub fn reviewed_by(&self) -> Option<&str> {
+        self.extra.get("reviewed_by").and_then(Value::as_str)
+    }
+
+    pub fn reviewed_at(&self) -> Option<&str> {
+        self.extra.get("reviewed_at").and_then(Value::as_str)
+    }
+
+    pub fn candidate_scope(&self) -> Option<&str> {
+        self.extra.get("candidate_scope").and_then(Value::as_str)
+    }
+
+    /// Set schema-2 page provenance. Legacy callers that do not supply a
+    /// reviewer are normalized to pending, never silently marked reviewed.
+    pub fn set_provenance(
+        &mut self,
+        origin: &str,
+        reviewed: bool,
+        review_status: &str,
+        reviewed_by: Option<&str>,
+        reviewed_at: Option<&str>,
+        candidate_scope: &str,
+    ) {
+        self.extra.insert("origin".to_string(), Value::from(origin));
+        self.extra
+            .insert("reviewed".to_string(), Value::from(reviewed));
+        self.extra
+            .insert("review_status".to_string(), Value::from(review_status));
+        self.extra
+            .insert("candidate_scope".to_string(), Value::from(candidate_scope));
+        set_optional_provenance(&mut self.extra, "reviewed_by", reviewed_by);
+        set_optional_provenance(&mut self.extra, "reviewed_at", reviewed_at);
+    }
+
+    pub fn mark_reviewed(&mut self, reviewer: &str, reviewed_at: &str) {
+        let scope = if self.candidate_id.is_some() {
+            "candidate"
+        } else {
+            "page"
+        };
+        let origin = self.origin().unwrap_or("manual").to_string();
+        self.set_provenance(
+            &origin,
+            true,
+            "reviewed",
+            Some(reviewer),
+            Some(reviewed_at),
+            scope,
+        );
+    }
+}
+
+fn set_optional_provenance(extra: &mut BTreeMap<String, Value>, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        extra.insert(key.to_string(), Value::from(value));
+    } else {
+        extra.remove(key);
+    }
+}
+
+fn default_candidate_origin() -> String {
+    "candidate".to_string()
+}
+
+fn default_pending_status() -> String {
+    "pending".to_string()
+}
+
+fn default_candidate_scope() -> String {
+    "candidate".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -173,21 +325,62 @@ impl VisualReport {
 
 impl VisualAudit {
     pub fn load(path: &Path) -> Result<Self> {
+        Ok(Self::load_with_migration(path)?.audit)
+    }
+
+    /// Load schema 1 or 2. Schema 1 is migrated in memory and every migrated
+    /// disposition is explicitly `legacy-unverified`; reading never writes.
+    pub fn load_with_migration(path: &Path) -> Result<VisualAuditLoad> {
         let bytes = std::fs::read(path).map_err(|error| io(path, error))?;
-        let audit: Self = serde_json::from_slice(&bytes).map_err(|source| Error::Parse {
+        let mut audit: Self = serde_json::from_slice(&bytes).map_err(|source| Error::Parse {
             path: path.to_path_buf(),
             message: format!("visual audit JSON: {source}"),
         })?;
-        if audit.schema_version != VISUAL_AUDIT_SCHEMA_VERSION {
+        if !matches!(
+            audit.schema_version,
+            LEGACY_VISUAL_AUDIT_SCHEMA_VERSION | VISUAL_AUDIT_SCHEMA_VERSION
+        ) {
             return Err(Error::Parse {
                 path: path.to_path_buf(),
                 message: format!(
-                    "visual audit schema {} is not supported; expected {VISUAL_AUDIT_SCHEMA_VERSION}",
+                    "visual audit schema {} is not supported; expected 1 or {VISUAL_AUDIT_SCHEMA_VERSION}",
                     audit.schema_version
                 ),
             });
         }
-        Ok(audit)
+        let migration = audit.migrate_legacy();
+        Ok(VisualAuditLoad { audit, migration })
+    }
+
+    fn migrate_legacy(&mut self) -> Option<VisualAuditMigration> {
+        if self.schema_version != LEGACY_VISUAL_AUDIT_SCHEMA_VERSION {
+            return None;
+        }
+        let mut migrated_entries = 0;
+        for entry in &mut self.source_pages {
+            let scope = if entry.candidate_id.is_some() {
+                "candidate"
+            } else {
+                "page"
+            };
+            entry.set_provenance("legacy", false, "legacy-unverified", None, None, scope);
+            migrated_entries += 1;
+        }
+        for review in &mut self.candidate_reviews {
+            review.origin = "legacy".to_string();
+            review.reviewed = false;
+            review.review_status = "legacy-unverified".to_string();
+            review.reviewed_by = None;
+            review.reviewed_at = None;
+            review.candidate_scope = "candidate".to_string();
+            migrated_entries += 1;
+        }
+        self.schema_version = VISUAL_AUDIT_SCHEMA_VERSION;
+        Some(VisualAuditMigration {
+            from_schema: LEGACY_VISUAL_AUDIT_SCHEMA_VERSION,
+            to_schema: VISUAL_AUDIT_SCHEMA_VERSION,
+            migrated_entries,
+        })
     }
 
     /// Load and validate a manifest, with a single error surface for build
@@ -299,6 +492,12 @@ impl VisualAudit {
         if let Some(stale) = &figure_gate.stale {
             warnings.push(stale.clone());
         }
+        if let Some(warning) = &figure_gate.index_warning {
+            warnings.push(warning.clone());
+        }
+        if let Some(error) = &figure_gate.error {
+            unresolved.push(format!("candidate manifest is corrupt: {error}"));
+        }
         let mut asset_hashes = HashMap::<String, String>::new();
         let mut counts = HashMap::<&str, usize>::new();
         for entry in &self.source_pages {
@@ -314,6 +513,7 @@ impl VisualAudit {
                 continue;
             }
             seen_pages.insert(page_key.clone());
+            validate_page_provenance(entry, &key, &mut unresolved);
             if !DECISIONS.contains(&entry.decision.as_str()) {
                 unresolved.push(format!("{key}: unknown decision {:?}", entry.decision));
                 continue;
@@ -439,13 +639,74 @@ impl VisualAudit {
             }
         }
 
+        let mut seen_reviews = HashSet::new();
+        for review in &self.candidate_reviews {
+            let key = format!("{}:{}:{}", review.source, review.page, review.candidate_id);
+            if !seen_reviews.insert(key.clone()) {
+                unresolved.push(format!("{key}: duplicate candidate review"));
+                continue;
+            }
+            if !figure_gate.candidates.contains(&(
+                review.source.clone(),
+                review.page,
+                review.candidate_id.clone(),
+            )) {
+                unresolved.push(format!("{key}: not an expected core/table candidate"));
+            }
+            if !valid_bbox(review.bbox) {
+                unresolved.push(format!("{key}: invalid candidate bbox"));
+            }
+            if !matches!(
+                review.reconstruction.as_str(),
+                "d2_concept" | "d2_schematic" | "table" | "text" | "unique"
+            ) {
+                unresolved.push(format!(
+                    "{key}: unknown reconstruction {:?}",
+                    review.reconstruction
+                ));
+            }
+            if !DECISIONS.contains(&review.suggested_decision.as_str()) {
+                unresolved.push(format!(
+                    "{key}: unknown suggested decision {:?}",
+                    review.suggested_decision
+                ));
+            }
+            if review
+                .decision
+                .as_deref()
+                .is_some_and(|decision| !DECISIONS.contains(&decision))
+            {
+                unresolved.push(format!("{key}: unknown decision {:?}", review.decision));
+            }
+            if review.reason.trim().is_empty() {
+                unresolved.push(format!("{key}: candidate review needs a reason"));
+            }
+            if review.decision.is_none() {
+                unresolved.push(format!("{key}: candidate review has no decision"));
+            }
+            validate_review_provenance(review, &key, &mut unresolved);
+            if let Some(expected) = review.source_digest.as_deref()
+                && let Some(source) = inventory
+                    .sources
+                    .iter()
+                    .find(|source| source.filename.trim_end_matches(".pdf") == review.source)
+                && let Some(actual) = source.source_digest.as_deref()
+                && actual != expected
+            {
+                warnings.push(format!(
+                    "{key}: source digest changed; rerun visual candidates and review"
+                ));
+            }
+        }
+
         let mut missing_candidates = Vec::new();
         for (source, page, candidate) in &figure_gate.candidates {
-            if !self.source_pages.iter().any(|entry| {
-                entry.source == *source
-                    && entry.page == *page
-                    && entry.candidate_id.as_deref() == Some(candidate.as_str())
-            }) {
+            let candidate_review = self.candidate_reviews.iter().any(|review| {
+                review.source == *source
+                    && review.page == *page
+                    && review.candidate_id == *candidate
+            });
+            if !candidate_review {
                 missing_candidates.push(format!("{source}:{page}:{candidate}"));
             }
         }
@@ -471,7 +732,8 @@ impl VisualAudit {
         // advisory, not a failed build.
         let passed = missing_low_text.is_empty()
             && unresolved.is_empty()
-            && (gate != "required" || missing_figures.is_empty());
+            && (gate != "required"
+                || (missing_figures.is_empty() && missing_candidates.is_empty()));
         // `passed` is the blocking signal. `status` describes the gate policy
         // that produced it; `passed` is true only for a required, clean gate.
         let status = if !passed {
@@ -537,28 +799,67 @@ impl VisualAudit {
             Ok(Self {
                 schema_version: VISUAL_AUDIT_SCHEMA_VERSION,
                 source_pages: Vec::new(),
+                candidate_reviews: Vec::new(),
             })
         }
     }
 
-    /// Write the manifest atomically.
-    pub fn save(&self, path: &Path) -> Result<()> {
-        let text = serde_json::to_string_pretty(self).map_err(|error| Error::Parse {
-            path: path.to_path_buf(),
-            message: format!("serialize visual audit: {error}"),
-        })?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| io(parent, error))?;
-        }
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, text + "\n").map_err(|error| io(&temporary, error))?;
-        std::fs::rename(&temporary, path).map_err(|error| io(path, error))?;
-        Ok(())
+    /// Write schema 2 atomically under the guide lock. Existing schema-1 data
+    /// is validated and backed up before the first schema-2 replacement.
+    pub fn save(&self, path: &Path) -> Result<VisualAuditWriteReport> {
+        let guide_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let _lock =
+            ArtifactLock::guide(guide_dir).map_err(|error| audit_artifact_error(path, error))?;
+        let existing = path
+            .exists()
+            .then(|| Self::load_with_migration(path))
+            .transpose()?;
+        let original_bytes = if existing
+            .as_ref()
+            .is_some_and(|loaded| loaded.migration.is_some())
+        {
+            Some(std::fs::read(path).map_err(|error| io(path, error))?)
+        } else {
+            None
+        };
+        let existing_migration = existing
+            .as_ref()
+            .and_then(|loaded| loaded.migration.clone());
+        let mut normalized = self.clone();
+        let self_migration = normalized.migrate_legacy();
+        normalized.normalize_provenance();
+        normalized.sort();
+        let migration = existing_migration.or(self_migration);
+        Self::save_locked(path, &normalized, migration, original_bytes.as_deref())
     }
 
-    /// Insert or replace one candidate decision. The write is atomic.
-    pub fn upsert(path: &Path, entry: VisualEntry) -> Result<()> {
-        let mut audit = Self::load_or_default(path)?;
+    /// Insert or replace one page/candidate decision in a guide-locked
+    /// read-modify-write transaction. Concurrent processes cannot lose entries.
+    pub fn upsert(path: &Path, entry: VisualEntry) -> Result<VisualAuditWriteReport> {
+        let guide_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let _lock =
+            ArtifactLock::guide(guide_dir).map_err(|error| audit_artifact_error(path, error))?;
+        let loaded = if path.exists() {
+            Some(Self::load_with_migration(path)?)
+        } else {
+            None
+        };
+        let original_bytes = if loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.migration.is_some())
+        {
+            Some(std::fs::read(path).map_err(|error| io(path, error))?)
+        } else {
+            None
+        };
+        let migration = loaded.as_ref().and_then(|loaded| loaded.migration.clone());
+        let mut audit = loaded.map(|loaded| loaded.audit).unwrap_or_else(|| Self {
+            schema_version: VISUAL_AUDIT_SCHEMA_VERSION,
+            source_pages: Vec::new(),
+            candidate_reviews: Vec::new(),
+        });
+        let mut entry = entry;
+        normalize_entry_provenance(&mut entry);
         let key = (entry.source.clone(), entry.page, entry.candidate_id.clone());
         if let Some(existing) = audit.source_pages.iter_mut().find(|existing| {
             (
@@ -571,14 +872,200 @@ impl VisualAudit {
         } else {
             audit.source_pages.push(entry);
         }
-        audit.source_pages.sort_by(|a, b| {
-            a.source
-                .cmp(&b.source)
-                .then_with(|| a.page.cmp(&b.page))
-                .then_with(|| a.candidate_id.cmp(&b.candidate_id))
-        });
-        audit.save(path)
+        audit.normalize_provenance();
+        audit.sort();
+        Self::save_locked(path, &audit, migration, original_bytes.as_deref())
     }
+
+    fn save_locked(
+        path: &Path,
+        audit: &Self,
+        migration: Option<VisualAuditMigration>,
+        original_bytes: Option<&[u8]>,
+    ) -> Result<VisualAuditWriteReport> {
+        let mut bytes = serde_json::to_vec_pretty(audit).map_err(|error| Error::Parse {
+            path: path.to_path_buf(),
+            message: format!("serialize visual audit: {error}"),
+        })?;
+        bytes.push(b'\n');
+        let backup_path =
+            if let (Some(migration), Some(original)) = (migration.as_ref(), original_bytes) {
+                let guide_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                let timestamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                let backup = guide_dir.join("data/visual-audit.backups").join(format!(
+                    "visual-audit.schema-{}.{timestamp}.{}.{}.json",
+                    migration.from_schema,
+                    std::process::id(),
+                    VISUAL_BACKUP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                ));
+                atomic_write(&backup, original)
+                    .map_err(|error| audit_artifact_error(&backup, error))?;
+                Some(backup)
+            } else {
+                None
+            };
+        atomic_write(path, &bytes).map_err(|error| audit_artifact_error(path, error))?;
+        Ok(VisualAuditWriteReport {
+            migration,
+            backup_path,
+        })
+    }
+
+    fn normalize_provenance(&mut self) {
+        for entry in &mut self.source_pages {
+            normalize_entry_provenance(entry);
+        }
+    }
+
+    fn sort(&mut self) {
+        self.source_pages.sort_by(|left, right| {
+            left.source
+                .cmp(&right.source)
+                .then_with(|| left.page.cmp(&right.page))
+                .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+        });
+        self.candidate_reviews.sort_by(|left, right| {
+            left.source
+                .cmp(&right.source)
+                .then_with(|| left.page.cmp(&right.page))
+                .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+        });
+    }
+}
+
+static VISUAL_BACKUP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn normalize_entry_provenance(entry: &mut VisualEntry) {
+    if entry.origin().is_none() {
+        let scope = if entry.candidate_id.is_some() {
+            "candidate"
+        } else {
+            "page"
+        };
+        entry.set_provenance("manual", false, "pending", None, None, scope);
+    }
+}
+
+fn audit_artifact_error(path: &Path, error: folisift_core::Error) -> Error {
+    match error {
+        folisift_core::Error::Io { source, .. } => io(path, source),
+        other => Error::Parse {
+            path: path.to_path_buf(),
+            message: format!("artifact transaction: {other}"),
+        },
+    }
+}
+
+fn validate_page_provenance(entry: &VisualEntry, key: &str, unresolved: &mut Vec<String>) {
+    let expected_scope = if entry.candidate_id.is_some() {
+        "candidate"
+    } else {
+        "page"
+    };
+    validate_provenance(
+        key,
+        entry.origin(),
+        entry.reviewed(),
+        entry.review_status(),
+        entry.reviewed_by(),
+        entry.reviewed_at(),
+        entry.candidate_scope(),
+        Some(expected_scope),
+        unresolved,
+    );
+}
+
+fn validate_review_provenance(review: &CandidateReview, key: &str, unresolved: &mut Vec<String>) {
+    validate_provenance(
+        key,
+        Some(&review.origin),
+        review.reviewed,
+        Some(&review.review_status),
+        review.reviewed_by.as_deref(),
+        review.reviewed_at.as_deref(),
+        Some(&review.candidate_scope),
+        Some("candidate"),
+        unresolved,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_provenance(
+    key: &str,
+    origin: Option<&str>,
+    reviewed: bool,
+    review_status: Option<&str>,
+    reviewed_by: Option<&str>,
+    reviewed_at: Option<&str>,
+    candidate_scope: Option<&str>,
+    expected_scope: Option<&str>,
+    unresolved: &mut Vec<String>,
+) {
+    if !origin.is_some_and(|origin| {
+        matches!(
+            origin,
+            "legacy" | "manual" | "candidate" | "low-text" | "layout"
+        )
+    }) {
+        unresolved.push(format!("{key}: missing or unknown provenance origin"));
+    }
+    if candidate_scope != expected_scope {
+        unresolved.push(format!(
+            "{key}: candidate_scope must be {:?}",
+            expected_scope
+        ));
+    }
+    match review_status {
+        Some("legacy-unverified") => {
+            unresolved.push(format!(
+                "{key}: legacy-unverified; explicit review required"
+            ));
+        }
+        Some("pending") => {
+            unresolved.push(format!("{key}: pending human review"));
+        }
+        Some("reviewed") if reviewed => {
+            if reviewed_by.is_none_or(|value| value.trim().is_empty()) {
+                unresolved.push(format!("{key}: reviewed entry needs reviewed_by"));
+            }
+            match reviewed_at {
+                Some(value)
+                    if !value.trim().is_empty()
+                        && chrono::DateTime::parse_from_rfc3339(value).is_ok() => {}
+                _ => unresolved.push(format!(
+                    "{key}: reviewed entry needs an RFC3339 reviewed_at"
+                )),
+            }
+        }
+        Some("reviewed") => unresolved.push(format!(
+            "{key}: review_status reviewed requires reviewed:true"
+        )),
+        _ => unresolved.push(format!("{key}: missing or unknown review_status")),
+    }
+    if reviewed && review_status != Some("reviewed") {
+        unresolved.push(format!(
+            "{key}: reviewed:true requires review_status reviewed"
+        ));
+    }
+    if origin == Some("legacy") && (reviewed || review_status != Some("legacy-unverified")) {
+        unresolved.push(format!("{key}: legacy origin cannot be human-reviewed"));
+    }
+    if !reviewed && (reviewed_by.is_some() || reviewed_at.is_some()) {
+        unresolved.push(format!(
+            "{key}: unreviewed entry cannot carry reviewer provenance"
+        ));
+    }
+}
+
+fn valid_bbox(bbox: Rect) -> bool {
+    [bbox.x, bbox.y, bbox.width, bbox.height]
+        .iter()
+        .all(|value| value.is_finite())
+        && bbox.width > 0.0
+        && bbox.height > 0.0
 }
 
 fn validate_embed_entry(
@@ -728,6 +1215,8 @@ struct FigureGate {
     basis: &'static str,
     manifest: Option<String>,
     stale: Option<String>,
+    index_warning: Option<String>,
+    error: Option<String>,
 }
 
 impl FigureGate {
@@ -738,6 +1227,8 @@ impl FigureGate {
             basis: "none",
             manifest: None,
             stale: None,
+            index_warning: None,
+            error: None,
         }
     }
 }
@@ -748,50 +1239,42 @@ fn figure_gate(
     intentional_pages: &[usize],
     min_score: u32,
 ) -> FigureGate {
-    let manifest_path = guide_dir.join("data/visual-candidates.json");
-    if manifest_path.is_file()
-        && let Ok(manifest) = CandidateManifest::read(&manifest_path)
-    {
-        let stale = manifest_stale_reason(&manifest, inventory);
-        if stale.is_none() {
-            let mut pages = manifest
-                .gate_pages(min_score)
-                .into_iter()
-                .collect::<Vec<_>>();
-            pages.retain(|(_, page)| !intentional_pages.contains(page));
+    let index_path = guide_dir.join(CANDIDATE_INDEX_PATH);
+    let canonical_path = guide_dir.join(CANDIDATE_STORAGE_DIR);
+    let snapshot = match CandidateManifest::load_store(guide_dir) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            let mut pages = raw_figure_pages(guide_dir, inventory, intentional_pages);
             pages.sort();
             pages.dedup();
-            let mut candidates = Vec::new();
-            for source in &manifest.sources {
-                for candidate in &source.candidates {
-                    if candidate.score < min_score {
-                        continue;
-                    }
-                    let decorative = matches!(
-                        candidate.relevance.label.as_str(),
-                        "decorative" | "seductive"
-                    );
-                    if candidate.relevance.label == "core"
-                        || (candidate.reconstruction.kind == "table" && !decorative)
-                    {
-                        candidates.push((
-                            source.source.clone(),
-                            candidate.page,
-                            candidate.id.clone(),
-                        ));
-                    }
-                }
-            }
-            candidates.sort();
-            candidates.dedup();
             return FigureGate {
                 pages,
-                candidates,
-                basis: "candidates",
-                manifest: Some(manifest_path.display().to_string()),
+                candidates: Vec::new(),
+                basis: "candidate-error",
+                manifest: Some(canonical_path.display().to_string()),
                 stale: None,
+                index_warning: None,
+                error: Some(error.to_string()),
             };
         }
+    };
+    let manifest_path = if snapshot.storage == CandidateStorage::CanonicalDirectory {
+        canonical_path
+    } else {
+        index_path
+    };
+    let manifest_display = manifest_path.display().to_string();
+    let index_warning = match &snapshot.index_status {
+        CandidateIndexStatus::Stale => Some(
+            "derived visual candidate index is stale; rebuild it from the canonical source manifests"
+                .to_string(),
+        ),
+        CandidateIndexStatus::Corrupt(message) => Some(format!(
+            "derived visual candidate index is corrupt ({message}); canonical files remain authoritative; quarantine and rebuild the index explicitly"
+        )),
+        CandidateIndexStatus::Missing | CandidateIndexStatus::Current => None,
+    };
+    if snapshot.storage == CandidateStorage::Empty {
         let mut pages = raw_figure_pages(guide_dir, inventory, intentional_pages);
         pages.sort();
         pages.dedup();
@@ -799,21 +1282,62 @@ fn figure_gate(
             pages,
             candidates: Vec::new(),
             basis: "layout-blocks",
-            manifest: Some(manifest_path.display().to_string()),
-            stale,
+            manifest: None,
+            stale: None,
+            index_warning,
+            error: None,
         };
     }
-    let mut pages = raw_figure_pages(guide_dir, inventory, intentional_pages);
+    let manifest = snapshot.manifest;
+    let stale = manifest_stale_reason(&manifest, inventory);
+    if stale.is_some() {
+        let mut pages = raw_figure_pages(guide_dir, inventory, intentional_pages);
+        pages.sort();
+        pages.dedup();
+        return FigureGate {
+            pages,
+            candidates: Vec::new(),
+            basis: "layout-blocks",
+            manifest: Some(manifest_display),
+            stale,
+            index_warning,
+            error: None,
+        };
+    }
+    let mut pages = manifest
+        .gate_pages(min_score)
+        .into_iter()
+        .collect::<Vec<_>>();
+    pages.retain(|(_, page)| !intentional_pages.contains(page));
     pages.sort();
     pages.dedup();
+    let mut candidates = Vec::new();
+    for source in &manifest.sources {
+        for candidate in &source.candidates {
+            if candidate.score < min_score {
+                continue;
+            }
+            let decorative = matches!(
+                candidate.relevance.label.as_str(),
+                "decorative" | "seductive"
+            );
+            if candidate.relevance.label == "core"
+                || (candidate.reconstruction.kind == "table" && !decorative)
+            {
+                candidates.push((source.source.clone(), candidate.page, candidate.id.clone()));
+            }
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
     FigureGate {
         pages,
-        candidates: Vec::new(),
-        basis: "layout-blocks",
-        manifest: manifest_path
-            .is_file()
-            .then(|| manifest_path.display().to_string()),
+        candidates,
+        basis: "candidates",
+        manifest: Some(manifest_display),
         stale: None,
+        index_warning,
+        error: None,
     }
 }
 
@@ -830,23 +1354,41 @@ fn manifest_stale_reason(manifest: &CandidateManifest, inventory: &Inventory) ->
             manifest.scorer_version
         ));
     }
+    for source in &manifest.sources {
+        if !inventory
+            .sources
+            .iter()
+            .any(|item| item.filename.trim_end_matches(".pdf") == source.source)
+        {
+            return Some(format!(
+                "candidate manifest source {} is not in the inventory; run visual candidates --write",
+                source.source
+            ));
+        }
+    }
     for source in &inventory.sources {
         let id = source.filename.trim_end_matches(".pdf");
-        let Some(expected) = source.source_digest.as_deref() else {
-            continue;
+        let Some(candidate_source) = manifest
+            .sources
+            .iter()
+            .find(|candidate_source| candidate_source.source == id)
+        else {
+            return Some(format!(
+                "candidate manifest has no entry for {id}; run visual candidates --write"
+            ));
         };
-        match manifest.source_digest(id) {
-            Some(actual) if actual == expected => {}
-            Some(_) => {
-                return Some(format!(
-                    "candidate manifest digest for {id} is stale; run visual candidates --write"
-                ));
-            }
-            None => {
-                return Some(format!(
-                    "candidate manifest has no entry for {id}; run visual candidates --write"
-                ));
-            }
+        if candidate_source.pages != source.pages {
+            return Some(format!(
+                "candidate manifest page count for {id} is {}; inventory has {}; run visual candidates --write",
+                candidate_source.pages, source.pages
+            ));
+        }
+        if let Some(expected) = source.source_digest.as_deref()
+            && candidate_source.source_digest != expected
+        {
+            return Some(format!(
+                "candidate manifest digest for {id} is stale; run visual candidates --write"
+            ));
         }
     }
     None
@@ -971,7 +1513,7 @@ mod tests {
     }
 
     fn entry(page: usize, decision: &str) -> VisualEntry {
-        VisualEntry {
+        let mut entry = VisualEntry {
             source: "PD0".to_string(),
             page,
             decision: decision.to_string(),
@@ -1001,6 +1543,16 @@ mod tests {
             quality_exception: false,
             notes: None,
             extra: BTreeMap::new(),
+        };
+        entry.mark_reviewed("test-reviewer", "2026-11-26T00:00:00Z");
+        entry
+    }
+
+    fn make_audit(entries: Vec<VisualEntry>) -> VisualAudit {
+        VisualAudit {
+            schema_version: VISUAL_AUDIT_SCHEMA_VERSION,
+            source_pages: entries,
+            candidate_reviews: Vec::new(),
         }
     }
 
@@ -1010,19 +1562,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut cover = entry(1, "decorative");
         cover.reason = Some("kapak görseli; içerik değil".to_string());
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![cover],
-        };
+        let audit = make_audit(vec![cover]);
         let report = audit.validate(&inventory, dir.path());
         assert!(report.unresolved.is_empty(), "{:?}", report.unresolved);
 
         let mut other = entry(1, "decorative");
         other.reason = Some("tarihsel fotoğraf".to_string());
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![other],
-        };
+        let audit = make_audit(vec![other]);
         let report = audit.validate(&inventory, dir.path());
         assert!(report.unresolved.is_empty(), "{:?}", report.unresolved);
         assert!(
@@ -1034,10 +1580,7 @@ mod tests {
 
         let mut missing = entry(1, "decorative");
         missing.reason = None;
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![missing],
-        };
+        let audit = make_audit(vec![missing]);
         let report = audit.validate(&inventory, dir.path());
         assert!(
             report
@@ -1051,10 +1594,7 @@ mod tests {
     fn visual_status_reflects_gate_policy() {
         let inventory = inventory(vec![1]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![entry(1, "decorative")],
-        };
+        let audit = make_audit(vec![entry(1, "decorative")]);
         let warn = audit.validate_with_gate(Path::new(""), &inventory, dir.path(), "warn", &[], 50);
         assert!(warn.passed, "{warn:?}");
         assert_eq!(warn.status, "advisory");
@@ -1065,10 +1605,7 @@ mod tests {
         assert_eq!(required.status, "passed");
         assert_eq!(required.gate_result, "pass");
 
-        let empty = VisualAudit {
-            schema_version: 1,
-            source_pages: Vec::new(),
-        };
+        let empty = make_audit(Vec::new());
         let failed =
             empty.validate_with_gate(Path::new(""), &inventory, dir.path(), "warn", &[], 50);
         assert!(!failed.passed);
@@ -1139,10 +1676,7 @@ mod tests {
                 low_text_pages: 0,
             },
         };
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: Vec::new(),
-        };
+        let audit = make_audit(Vec::new());
         let report = audit.validate_with(Path::new(""), &inventory, dir.path(), true);
         assert_eq!(report.figure_pages, 1);
         assert!(report.missing.contains(&"PD0:1".to_string()));
@@ -1215,13 +1749,13 @@ mod tests {
             reason: "test".to_string(),
         };
         let manifest = CandidateManifest {
-            schema_version: 1,
+            schema_version: crate::visual_candidates::CANDIDATE_MANIFEST_SCHEMA_VERSION,
             scorer_version: crate::visual_candidates::SCORER_VERSION,
             generated_from: "test".to_string(),
             sources: vec![CandidateSource {
                 source: "PD0".to_string(),
                 source_digest: "digest".to_string(),
-                pages: 2,
+                pages: 10,
                 candidates: vec![candidate(1, 80, "core"), candidate(2, 95, "decorative")],
             }],
         };
@@ -1230,6 +1764,80 @@ mod tests {
             .expect("write manifest");
         let pages = figure_gate(dir.path(), &inventory(vec![]), &[], 50).pages;
         assert_eq!(pages, vec![("PD0".to_string(), 1)]);
+
+        let mut audit = make_audit(vec![entry(1, "describe")]);
+        let required = audit.validate_with_gate(
+            Path::new(""),
+            &inventory(vec![]),
+            dir.path(),
+            "required",
+            &[],
+            50,
+        );
+        assert!(!required.passed);
+        assert_eq!(required.missing_candidates, vec!["PD0:1:PD0:p1:b0"]);
+        let warn = audit.validate_with_gate(
+            Path::new(""),
+            &inventory(vec![]),
+            dir.path(),
+            "warn",
+            &[],
+            50,
+        );
+        assert!(warn.passed, "{warn:?}");
+        assert_eq!(warn.missing_candidates.len(), 1);
+
+        let candidate = candidate(1, 80, "core");
+        audit.candidate_reviews = vec![CandidateReview {
+            source: "PD0".to_string(),
+            page: 1,
+            candidate_id: candidate.id.clone(),
+            bbox: candidate.bbox,
+            reconstruction: "unique".to_string(),
+            suggested_decision: "describe".to_string(),
+            decision: Some("describe".to_string()),
+            reason: "Reviewed the source chart.".to_string(),
+            origin: "candidate".to_string(),
+            reviewed: true,
+            review_status: "reviewed".to_string(),
+            reviewed_by: Some("reviewer".to_string()),
+            reviewed_at: Some("2026-11-26T00:00:00Z".to_string()),
+            source_digest: None,
+            candidate_scope: "candidate".to_string(),
+            asset: None,
+            hash: None,
+            quality: None,
+            extra: BTreeMap::new(),
+        }];
+        let required = audit.validate_with_gate(
+            Path::new(""),
+            &inventory(vec![]),
+            dir.path(),
+            "required",
+            &[],
+            50,
+        );
+        assert!(required.passed, "{required:?}");
+        assert!(required.missing_candidates.is_empty());
+
+        audit.candidate_reviews[0].reviewed = false;
+        audit.candidate_reviews[0].review_status = "pending".to_string();
+        audit.candidate_reviews[0].reviewed_by = None;
+        audit.candidate_reviews[0].reviewed_at = None;
+        let warn = audit.validate_with_gate(
+            Path::new(""),
+            &inventory(vec![]),
+            dir.path(),
+            "warn",
+            &[],
+            50,
+        );
+        assert!(!warn.passed);
+        assert!(
+            warn.unresolved
+                .iter()
+                .any(|issue| issue.contains("pending human review"))
+        );
     }
 
     #[test]
@@ -1267,10 +1875,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut crop = entry(1, "embed_crop");
         crop.caption = None;
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![crop],
-        };
+        let audit = make_audit(vec![crop]);
         let report = audit.validate(&inventory, dir.path());
         assert!(!report.passed);
         assert!(
@@ -1281,10 +1886,7 @@ mod tests {
         );
         let mut describe = entry(1, "describe");
         describe.reason = None;
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![describe],
-        };
+        let audit = make_audit(vec![describe]);
         assert!(
             audit
                 .validate(&inventory, dir.path())
@@ -1329,10 +1931,7 @@ mod tests {
         );
         layout.write_json(&blocks.join("PD0.json")).expect("layout");
         let inventory = inventory(Vec::new());
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: Vec::new(),
-        };
+        let audit = make_audit(Vec::new());
         let report = audit.validate_with_policy(Path::new(""), &inventory, dir.path(), true, &[1]);
         assert_eq!(report.figure_pages, 0);
         assert!(report.missing.is_empty(), "{:?}", report.missing);
@@ -1343,10 +1942,7 @@ mod tests {
     fn missing_low_text_and_figure_pages_are_reported_separately() {
         let inventory = inventory(vec![1]);
         let dir = tempfile::tempdir().expect("tempdir");
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: Vec::new(),
-        };
+        let audit = make_audit(Vec::new());
         let report = audit.validate_with(Path::new(""), &inventory, dir.path(), false);
         assert_eq!(report.missing_low_text, vec!["PD0:1"]);
         assert!(report.missing_figures.is_empty());
@@ -1365,10 +1961,7 @@ mod tests {
         crop.asset = Some("data/crops/x.png".to_string());
         crop.hash = None;
         crop.local_only = false;
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![crop],
-        };
+        let audit = make_audit(vec![crop]);
         let report = audit.validate(&inventory, dir.path());
         assert!(
             report
@@ -1386,10 +1979,7 @@ mod tests {
 
     #[test]
     fn every_low_text_page_needs_a_decision() {
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![entry(1, "text")],
-        };
+        let audit = make_audit(vec![entry(1, "text")]);
         let report = audit.validate(&inventory(vec![1, 2]), Path::new("."));
         assert!(!report.passed);
         assert_eq!(report.missing, vec!["PD0:2"]);
@@ -1397,10 +1987,7 @@ mod tests {
 
     #[test]
     fn decisions_without_reasons_are_unresolved() {
-        let mut audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![entry(1, "decorative")],
-        };
+        let mut audit = make_audit(vec![entry(1, "decorative")]);
         audit.source_pages[0].reason = None;
         audit.source_pages[0].priority = Some("low".to_string());
         let report = audit.validate(&inventory(vec![1]), Path::new("."));
@@ -1410,10 +1997,7 @@ mod tests {
 
     #[test]
     fn redraw_requires_an_existing_asset_inside_the_guide() {
-        let mut audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![entry(1, "redraw")],
-        };
+        let mut audit = make_audit(vec![entry(1, "redraw")]);
         audit.source_pages[0].asset = Some("../outside.json".to_string());
         let report = audit.validate(&inventory(vec![1]), Path::new("."));
         assert!(!report.passed);
@@ -1427,10 +2011,7 @@ mod tests {
         std::fs::write(root.path().join("diagrams/flow.json"), "{}").expect("asset");
         let mut redraw = entry(1, "redraw");
         redraw.asset = Some("diagrams/flow.json".to_string());
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![redraw, entry(2, "text")],
-        };
+        let audit = make_audit(vec![redraw, entry(2, "text")]);
         let report = audit.validate(&inventory(vec![1, 2]), root.path());
         assert!(report.passed, "{report:?}");
         assert_eq!(report.redrawn, 1);
@@ -1470,10 +2051,7 @@ mod tests {
         crop.caption = Some("ROC eğrisi ve eşik noktaları".to_string());
         crop.alt = Some("ROC eğrisi; yatay eksende FPR, dikey eksende TPR".to_string());
         crop.effective_dpi = Some(200.0);
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![crop],
-        };
+        let audit = make_audit(vec![crop]);
         let report = audit.validate(&inventory(vec![1]), root.path());
         assert!(report.passed, "{report:?}");
     }
@@ -1489,10 +2067,7 @@ mod tests {
         image.caption = Some("Sözdizim grafiği (kaynak görsel)".to_string());
         image.alt = Some("Sözdizim grafiği; ifade ve terim düğümleri".to_string());
         image.effective_dpi = Some(200.0);
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![image],
-        };
+        let audit = make_audit(vec![image]);
         let report = audit.validate(&inventory(vec![1]), root.path());
         assert!(
             report
@@ -1506,13 +2081,12 @@ mod tests {
     fn several_candidates_can_have_decisions_on_one_page() {
         let mut first = entry(1, "text");
         first.candidate_id = Some("PD0:p1:fig1".to_string());
+        first.mark_reviewed("test-reviewer", "2026-11-26T00:00:00Z");
         let mut second = entry(1, "describe");
         second.candidate_id = Some("PD0:p1:fig2".to_string());
         second.reason = Some("İkinci görsel metinle açıklandı.".to_string());
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![first, second],
-        };
+        second.mark_reviewed("test-reviewer", "2026-11-26T00:00:00Z");
+        let audit = make_audit(vec![first, second]);
         let report = audit.validate(&inventory(vec![1]), Path::new("."));
         assert!(report.passed, "{report:?}");
         assert_eq!(report.entries, 2);
@@ -1527,10 +2101,7 @@ mod tests {
         redraw.asset = Some("diagrams/flow.json".to_string());
         redraw.redraw_kind = Some("schematic".to_string());
         redraw.caption = Some("Küme ayrımı".to_string());
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![redraw.clone()],
-        };
+        let audit = make_audit(vec![redraw.clone()]);
         let report = audit.validate(&inventory(vec![1]), root.path());
         assert!(
             report
@@ -1539,10 +2110,187 @@ mod tests {
                 .any(|item| item.contains("şematik"))
         );
         redraw.caption = Some("Küme ayrımı (şematik)".to_string());
-        let audit = VisualAudit {
-            schema_version: 1,
-            source_pages: vec![redraw],
-        };
+        let audit = make_audit(vec![redraw]);
         assert!(audit.validate(&inventory(vec![1]), root.path()).passed);
+    }
+
+    #[test]
+    fn schema_one_migrates_to_unverified_schema_two_with_a_backup() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("visual-audit.json");
+        let legacy = br#"{
+  "schema_version": 1,
+  "source_pages": [
+    {"source":"PD0","page":1,"decision":"text","reason":"legacy decision"}
+  ]
+}
+"#;
+        std::fs::write(&path, legacy).expect("legacy audit");
+        let loaded = VisualAudit::load_with_migration(&path).expect("load legacy");
+        let migration = loaded.migration.expect("migration");
+        assert_eq!(migration.from_schema, 1);
+        assert_eq!(migration.to_schema, VISUAL_AUDIT_SCHEMA_VERSION);
+        assert_eq!(migration.migrated_entries, 1);
+        assert_eq!(loaded.audit.source_pages[0].origin(), Some("legacy"));
+        assert!(!loaded.audit.source_pages[0].reviewed());
+        assert_eq!(
+            loaded.audit.source_pages[0].review_status(),
+            Some("legacy-unverified")
+        );
+        let report = loaded.audit.validate(&inventory(vec![1]), directory.path());
+        assert!(!report.passed);
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .any(|issue| issue.contains("legacy-unverified"))
+        );
+        assert_eq!(std::fs::read(&path).expect("read-only load"), legacy);
+
+        let written = loaded.audit.save(&path).expect("save schema two");
+        assert_eq!(written.migration, Some(migration));
+        let backup = written.backup_path.expect("backup");
+        assert_eq!(std::fs::read(&backup).expect("backup bytes"), legacy);
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("saved audit")).expect("JSON");
+        assert_eq!(saved["schema_version"], VISUAL_AUDIT_SCHEMA_VERSION);
+        assert_eq!(saved["candidate_reviews"], serde_json::json!([]));
+        assert_eq!(saved["source_pages"][0]["origin"], "legacy");
+        assert_eq!(saved["source_pages"][0]["reviewed"], false);
+        assert_eq!(
+            saved["source_pages"][0]["review_status"],
+            "legacy-unverified"
+        );
+
+        let repeated = VisualAudit::load(&path)
+            .expect("load schema two")
+            .save(&path)
+            .expect("repeat save");
+        assert!(repeated.migration.is_none());
+        assert!(repeated.backup_path.is_none());
+    }
+
+    #[test]
+    fn reviewed_provenance_requires_identity_and_rfc3339_time() {
+        let mut reviewed = entry(1, "text");
+        reviewed.set_provenance(
+            "manual",
+            true,
+            "reviewed",
+            Some("reviewer"),
+            Some("yesterday"),
+            "page",
+        );
+        let report = make_audit(vec![reviewed]).validate(&inventory(vec![1]), Path::new("."));
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .any(|issue| issue.contains("RFC3339"))
+        );
+
+        let mut reviewed = entry(1, "text");
+        reviewed.set_provenance("manual", true, "reviewed", None, None, "page");
+        let report = make_audit(vec![reviewed]).validate(&inventory(vec![1]), Path::new("."));
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .any(|issue| issue.contains("reviewed_by"))
+        );
+    }
+
+    #[test]
+    fn concurrent_decision_upserts_preserve_every_page() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("visual-audit.json");
+        let mut threads = Vec::new();
+        for page in 1..=6 {
+            let path = path.clone();
+            threads.push(std::thread::spawn(move || {
+                VisualAudit::upsert(&path, entry(page, "text")).expect("upsert");
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("writer");
+        }
+        let audit = VisualAudit::load(&path).expect("load");
+        assert_eq!(audit.schema_version, VISUAL_AUDIT_SCHEMA_VERSION);
+        assert_eq!(audit.source_pages.len(), 6);
+        assert!(
+            audit
+                .source_pages
+                .windows(2)
+                .all(|pair| pair[0].page < pair[1].page)
+        );
+    }
+
+    #[test]
+    fn corrupt_audit_is_not_silently_reset_by_upsert() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("visual-audit.json");
+        std::fs::write(&path, b"{broken").expect("corrupt audit");
+        assert!(VisualAudit::upsert(&path, entry(1, "text")).is_err());
+        assert_eq!(std::fs::read(&path).expect("original"), b"{broken");
+    }
+
+    #[test]
+    fn corrupt_canonical_candidates_block_without_layout_fallback() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let report = crate::visual_candidates::CandidateReport {
+            guide: Some("test".to_string()),
+            source: "PD0".to_string(),
+            source_digest: "digest".to_string(),
+            source_pages: 10,
+            scorer_version: SCORER_VERSION,
+            counts: crate::visual_candidates::CandidateCounts::default(),
+            candidates: Vec::new(),
+            next: None,
+            policy: "test".to_string(),
+        };
+        let written =
+            CandidateManifest::write_source(directory.path(), &report).expect("candidate write");
+        std::fs::write(&written.canonical_path, b"{broken").expect("corrupt canonical");
+        let audit = make_audit(Vec::new());
+        let report = audit.validate_with_gate(
+            Path::new(""),
+            &inventory(vec![]),
+            directory.path(),
+            "required",
+            &[],
+            50,
+        );
+        assert!(!report.passed);
+        assert_eq!(report.basis, "candidate-error");
+        assert!(
+            report
+                .unresolved
+                .iter()
+                .any(|issue| issue.contains("candidate manifest is corrupt"))
+        );
+    }
+
+    #[test]
+    fn candidate_page_count_is_part_of_staleness() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let report = crate::visual_candidates::CandidateReport {
+            guide: Some("test".to_string()),
+            source: "PD0".to_string(),
+            source_digest: "digest".to_string(),
+            source_pages: 9,
+            scorer_version: SCORER_VERSION,
+            counts: crate::visual_candidates::CandidateCounts::default(),
+            candidates: Vec::new(),
+            next: None,
+            policy: "test".to_string(),
+        };
+        CandidateManifest::write_source(directory.path(), &report).expect("candidate write");
+        let gate = figure_gate(directory.path(), &inventory(vec![]), &[], 50);
+        assert_eq!(gate.basis, "layout-blocks");
+        assert!(
+            gate.stale
+                .as_deref()
+                .is_some_and(|reason| reason.contains("page count"))
+        );
     }
 }
