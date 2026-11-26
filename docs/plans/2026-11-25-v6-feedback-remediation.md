@@ -1,6 +1,6 @@
 # V6 feedback remediation — detailed plan
 
-- **Status:** Reviewed — ready for implementation; validated against `AGENTS.md`, `CONTEXT.md`, architecture and ADRs
+- **Status:** Implemented — all 19 findings covered; portable gates pass, external production gates require maintainer staging and human review.
 - **Date:** 2026-11-25
 - **Review:** 2026-11-26
 - **Baseline:** Folisift 0.24.0, build 271, MCP schema 19, 41 tools
