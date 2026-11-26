@@ -78,6 +78,8 @@ pub use section::{
 };
 pub use store::{LINKS_SCHEMA_VERSION, read_report, write_markdown_report, write_report};
 pub use topics::{
-    TopicCluster, TopicHeading, TopicReport, cache_matches, heading_term_report, inventory_digest,
-    model_signature, topic_report,
+    TOPIC_CACHE_VERSION, TOPIC_LABEL_SOURCE, TOPIC_LABELER_VERSION, TOPIC_STOPWORDS_VERSION,
+    TOPIC_TOKENIZER_VERSION, TopicCluster, TopicHeading, TopicReport, cache_matches,
+    heading_term_report, heading_term_report_with_language, inventory_digest, model_signature,
+    topic_report, topic_report_with_language,
 };
