@@ -141,6 +141,24 @@ pub struct SourceInsightsParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct VisualAuditParams {
+    /// Guide slug.
+    pub guide: String,
+    /// plan, seed, apply or review.
+    pub action: String,
+    /// Review items: [{source,page,candidate_id?,decision,reason}].
+    pub items: Option<Vec<Value>>,
+    /// Human reviewer identity; required for review.
+    pub reviewer: Option<String>,
+    /// ISO-8601 review time; required for review.
+    pub reviewed_at: Option<String>,
+    /// Do not write; return the exact plan.
+    pub dry_run: Option<bool>,
+    #[serde(flatten)]
+    pub response: OutputOptions,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct VisualReadParams {
     /// Guide slug that owns the OCR sidecar.
     pub guide: String,
@@ -2498,6 +2516,244 @@ impl FolisiftServer {
     }
 
     #[tool(
+        description = "Plan, seed, apply or review the visual audit with candidate provenance",
+        annotations(
+            title = "Visual audit",
+            read_only_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn visual_audit(
+        &self,
+        Parameters(params): Parameters<VisualAuditParams>,
+    ) -> Result<CallToolResult, String> {
+        let guide =
+            Guide::load(&self.workspace, &params.guide).map_err(|error| error.to_string())?;
+        let inventory = self.load_or_analyze_inventory(&guide).await?;
+        let store = folisift_parse::CandidateManifest::load_store(&guide.dir)
+            .map_err(|error| error.to_string())?;
+        let intentional = guide
+            .config
+            .audit
+            .as_ref()
+            .map(|policy| {
+                policy
+                    .intentional_pages
+                    .iter()
+                    .map(|page| {
+                        guide
+                            .sources
+                            .first()
+                            .map(|source| {
+                                format!(
+                                    "{}:{page}",
+                                    source
+                                        .file_stem()
+                                        .and_then(|value| value.to_str())
+                                        .unwrap_or("source")
+                                )
+                            })
+                            .unwrap_or_else(|| format!("source:{page}"))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let (expected, candidate_reviews) = visual_expected_set(&inventory, &store, &intentional);
+        let seed_path = self
+            .workspace
+            .resolve_write(guide.dir.join("data/visual-audit.seed.json"))
+            .map_err(|error| error.to_string())?;
+        let official_path = guide.visual_audit();
+        let dry_run = params.dry_run.unwrap_or(false);
+        match params.action.as_str() {
+            "plan" | "seed" => {
+                let seed = folisift_parse::VisualAudit {
+                    schema_version: 2,
+                    source_pages: expected
+                        .iter()
+                        .filter_map(|key| {
+                            let (source, page) = key.rsplit_once(':')?;
+                            Some(folisift_parse::VisualEntry {
+                                source: source.to_string(),
+                                page: page.parse().ok()?,
+                                decision: "describe".to_string(),
+                                reason: Some("seed draft; inspect the source page".to_string()),
+                                asset: None,
+                                crop: None,
+                                caption: None,
+                                alt: None,
+                                hash: None,
+                                local_only: false,
+                                priority: None,
+                                candidate_id: None,
+                                asset_kind: None,
+                                image_id: None,
+                                bbox: None,
+                                dpi: None,
+                                pixel_width: None,
+                                pixel_height: None,
+                                effective_dpi: None,
+                                relevance: None,
+                                reconstruction: None,
+                                redraw_kind: None,
+                                schematic_of: None,
+                                source_digest: None,
+                                renderer: None,
+                                quality: None,
+                                quality_exception: false,
+                                notes: None,
+                                extra: std::collections::BTreeMap::new(),
+                            })
+                        })
+                        .collect(),
+                    candidate_reviews,
+                };
+                if params.action == "seed" && !dry_run {
+                    if let Some(parent) = seed_path.parent() {
+                        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+                    }
+                    std::fs::write(
+                        &seed_path,
+                        serde_json::to_string_pretty(&seed).map_err(|error| error.to_string())?
+                            + "\n",
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
+                Ok(tool_result(
+                    json!({
+                        "action": params.action,
+                        "guide": guide.slug,
+                        "dry_run": dry_run,
+                        "expected_pages": expected.len(),
+                        "candidate_reviews": seed.candidate_reviews.len(),
+                        "seed_path": seed_path.display().to_string(),
+                        "official_path": official_path.display().to_string(),
+                        "pages": expected.iter().take(20).collect::<Vec<_>>(),
+                        "policy": "candidate-level provenance; no asset materialization or D2",
+                    }),
+                    format!(
+                        "Visual {} planned: {} pages, {} candidate reviews",
+                        params.action,
+                        expected.len(),
+                        seed.candidate_reviews.len()
+                    ),
+                ))
+            }
+            "apply" => {
+                let text = std::fs::read_to_string(&seed_path).map_err(|error| {
+                    format!("visual seed is missing; run action=seed first: {error}")
+                })?;
+                let seed: folisift_parse::VisualAudit =
+                    serde_json::from_str(&text).map_err(|error| error.to_string())?;
+                let known = expected
+                    .iter()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut issues = Vec::new();
+                for entry in &seed.source_pages {
+                    let key = format!("{}:{}", entry.source, entry.page);
+                    if !known.contains(&key) {
+                        issues.push(format!("stale seed page: {key}"));
+                    }
+                    if (entry.decision == "embed_crop" || entry.decision == "embed_image")
+                        && (entry.asset.is_none() || entry.hash.is_none())
+                    {
+                        issues.push(format!("incomplete embed draft remains pending: {key}"));
+                    }
+                }
+                if !issues.is_empty() {
+                    return Ok(tool_result(
+                        json!({"applied": false, "issues": issues}),
+                        "visual seed apply rejected",
+                    ));
+                }
+                if !dry_run {
+                    for entry in &seed.source_pages {
+                        folisift_parse::VisualAudit::upsert(&official_path, entry.clone())
+                            .map_err(|error| error.to_string())?;
+                    }
+                    if !seed.candidate_reviews.is_empty() {
+                        let mut official = folisift_parse::VisualAudit::load(&official_path)
+                            .map_err(|error| error.to_string())?;
+                        for review in &seed.candidate_reviews {
+                            if !official
+                                .candidate_reviews
+                                .iter()
+                                .any(|item| item.candidate_id == review.candidate_id)
+                            {
+                                official.candidate_reviews.push(review.clone());
+                            }
+                        }
+                        official
+                            .save(&official_path)
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
+                Ok(tool_result(
+                    json!({
+                        "applied": !dry_run,
+                        "dry_run": dry_run,
+                        "pages": seed.source_pages.len(),
+                        "candidate_reviews": seed.candidate_reviews.len(),
+                    }),
+                    "visual seed applied with preserved human entries",
+                ))
+            }
+            "review" => {
+                let items = params.items.clone().unwrap_or_default();
+                let reviewer = params.reviewer.clone().unwrap_or_default();
+                let reviewed_at = params.reviewed_at.clone().unwrap_or_default();
+                if items.is_empty() || reviewer.is_empty() || reviewed_at.is_empty() {
+                    return Ok(tool_result(
+                        json!({
+                            "reviewed": 0,
+                            "code": "REVIEW_PROVENANCE_REQUIRED",
+                            "next": "pass items, reviewer and reviewed_at",
+                        }),
+                        "visual review requires explicit human provenance",
+                    ));
+                }
+                let mut audit = folisift_parse::VisualAudit::load(&official_path)
+                    .map_err(|error| error.to_string())?;
+                let mut reviewed = 0usize;
+                for item in &items {
+                    let candidate_id = item["candidate_id"].as_str().unwrap_or_default();
+                    let decision = item["decision"].as_str().unwrap_or_default();
+                    let reason = item["reason"].as_str().unwrap_or_default();
+                    if decision.is_empty() || reason.is_empty() {
+                        continue;
+                    }
+                    if let Some(review) = audit
+                        .candidate_reviews
+                        .iter_mut()
+                        .find(|review| review.candidate_id == candidate_id)
+                    {
+                        review.decision = Some(decision.to_string());
+                        review.reason = reason.to_string();
+                        review.reviewed = true;
+                        review.review_status = "reviewed".to_string();
+                        review.reviewed_by = Some(reviewer.clone());
+                        review.reviewed_at = Some(reviewed_at.clone());
+                        reviewed += 1;
+                    }
+                }
+                if !dry_run && reviewed > 0 {
+                    audit
+                        .save(&official_path)
+                        .map_err(|error| error.to_string())?;
+                }
+                Ok(tool_result(
+                    json!({"reviewed": reviewed, "dry_run": dry_run, "reviewer": reviewer}),
+                    format!("reviewed {reviewed} visual candidates"),
+                ))
+            }
+            other => Err(format!(
+                "unknown visual_audit action {other:?}; use plan, seed, apply or review"
+            )),
+        }
+    }
+
+    #[tool(
         description = "Read a bounded local OCR sidecar; never runs OCR or network",
         annotations(title = "Visual read", read_only_hint = true, open_world_hint = false)
     )]
@@ -4617,9 +4873,9 @@ impl ServerHandler for FolisiftServer {
                     "profiles": ["core", "source", "authoring", "review", "fast", "deep"],
                     "profile_sizes": {
                         "core": 10,
-                        "source": 10,
-                        "authoring": 7,
-                        "review": 8,
+                        "source": 15,
+                        "authoring": 11,
+                        "review": 10,
                         "fast": 13,
                         "deep": 15,
                     },
@@ -5547,6 +5803,54 @@ fn sync_returned_pages(value: &mut Value) {
     object.insert("returned_pages".to_string(), json!(returned));
 }
 
+fn visual_expected_set(
+    inventory: &folisift_parse::Inventory,
+    store: &folisift_parse::CandidateStoreSnapshot,
+    intentional: &[String],
+) -> (Vec<String>, Vec<folisift_parse::CandidateReview>) {
+    let mut pages = std::collections::BTreeSet::<String>::new();
+    for source in &inventory.sources {
+        let id = source.filename.trim_end_matches(".pdf").to_string();
+        for page in &source.low_text_pages {
+            pages.insert(format!("{id}:{page}"));
+        }
+    }
+    let mut reviews = Vec::new();
+    for source in &store.manifest.sources {
+        let digest = source.source_digest.clone();
+        for candidate in &source.candidates {
+            if candidate.score < 30 {
+                continue;
+            }
+            let key = format!("{}:{}", candidate.source, candidate.page);
+            pages.insert(key.clone());
+            reviews.push(folisift_parse::CandidateReview {
+                source: candidate.source.clone(),
+                page: candidate.page,
+                candidate_id: candidate.id.clone(),
+                bbox: candidate.bbox,
+                reconstruction: candidate.reconstruction.kind.clone(),
+                suggested_decision: candidate.suggested.clone(),
+                decision: None,
+                reason: candidate.reason.clone(),
+                origin: "seed".to_string(),
+                reviewed: false,
+                review_status: "pending".to_string(),
+                reviewed_by: None,
+                reviewed_at: None,
+                source_digest: Some(digest.clone()),
+                candidate_scope: candidate.content_class.clone(),
+                asset: None,
+                hash: None,
+                quality: None,
+                extra: std::collections::BTreeMap::new(),
+            });
+        }
+    }
+    pages.retain(|key| !intentional.contains(key));
+    (pages.into_iter().collect(), reviews)
+}
+
 fn bounded_gate_report(report: &folisift_build::gates::GateReport) -> Value {
     let gates = report
         .gates
@@ -6076,6 +6380,7 @@ fn apply_profile(router: &mut ToolRouter<FolisiftServer>, profile: &str) {
             "visual_brief",
             "visual_evidence",
             "visual_candidates",
+            "visual_read",
             "visual_extract",
             "visual_decision",
             "visual_assets",
@@ -6088,6 +6393,7 @@ fn apply_profile(router: &mut ToolRouter<FolisiftServer>, profile: &str) {
             "diagram",
             "table_extract",
             "guide_plan",
+            "visual_audit",
             "visual_candidates",
             "visual_decision",
             "visual_assets",
@@ -6102,6 +6408,8 @@ fn apply_profile(router: &mut ToolRouter<FolisiftServer>, profile: &str) {
             "cost_report",
             "audit_guide",
             "qa_guide",
+            "visual_audit",
+            "visual_read",
         ][..],
         "fast" => &[
             "workspace_info",
@@ -6128,15 +6436,11 @@ fn apply_profile(router: &mut ToolRouter<FolisiftServer>, profile: &str) {
             "search_source",
             "guide_plan",
             "cost_report",
-            "table_extract",
             "citation_snippet",
             "visual_brief",
             "visual_candidates",
-            "visual_extract",
             "visual_decision",
-            "visual_assets",
             "links",
-            "graph",
             "build_guide",
             "qa_guide",
         ][..],

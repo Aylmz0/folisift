@@ -48,6 +48,15 @@ qualitative schematics, but it is not a plotting library.
 7. The MCP server stays LLM-free and network-free. Candidate reports are
    text-only; image bytes are never returned. The host decides, with or
    without vision.
+8. Candidate manifests are canonical per-source files with a derived index;
+   writes use guide/source locks, unique temp files, fsync and atomic rename.
+   A corrupt canonical file is a hard failure; a corrupt index is explicitly
+   quarantined and rebuilt.
+9. Visual audit schema 2 records page and candidate provenance separately.
+   Legacy schema-1 page entries migrate to `legacy-unverified`; `visual_audit`
+   can plan, seed, apply and review drafts, but only explicit human
+   `reviewer`/`reviewed_at`/reason decisions make candidate reviews reviewed.
+   Seed never materializes assets or executes D2.
 
 ## Consequences
 

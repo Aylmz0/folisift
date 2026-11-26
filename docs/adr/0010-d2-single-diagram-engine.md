@@ -38,6 +38,10 @@ sequence diagrams. D2 covers the whole diagram range with one pinned binary.
 6. D2 is pinned by exact version, salt, layout, fonts and post-processor
    version. A mismatch is an error, never a fallback.
 7. D2 is distributed unmodified under MPL-2.0 with a notice.
+8. Restyle changes config and invalidates diagram manifests by theme digest; it
+   returns `folisift diagram build --guide <slug> --all` as a separate command.
+   Neither `styles restyle` nor MCP executes D2. `allow_page_span` is rejected
+   until genuine multipage placement exists; there is no warning bypass.
 
 ## Consequences
 
