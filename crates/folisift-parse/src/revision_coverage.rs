@@ -1,16 +1,30 @@
 //! Source-scope coverage for revision sheets and knowledge organisers.
 //!
 //! These genres are selective by design, so they do not use the A–G heading
-//! gate. They declare a page scope in frontmatter and must cite every page in
-//! that scope at least once, using `[PD2, s. 26–29]` style references.
+//! gate. They declare a page scope in frontmatter. Two modes exist:
+//!
+//! - `page-citations` (the legacy default) requires every page in the declared
+//!   scope to be cited with `[PD2, s. 26–29]` style references;
+//! - `declaration` treats the scope as an intent. Uncited pages inside a valid
+//!   scope are evidence, not failure, but the scope itself must be valid and
+//!   each scoped source needs at least one body citation.
+//!
+//! Both modes reject malformed syntax, unknown sources/sections, out-of-range
+//! entries, overlapping scopes and out-of-scope body references. Declaration
+//! mode never claims full page coverage.
 
 use serde::Deserialize;
 
+use folisift_core::guide_plan::SourceScopeMode;
+
 use crate::inventory::Inventory;
 
+/// A body citation such as `[PD2, s. 6, 19–20]`; plain `PD2, s. 6` is also
+/// accepted. The page list is captured so multi-page citations are evidence for
+/// every listed page.
 static PAGE_REF_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?i)(?:\[)?\b([\p{L}\p{N}_.-]+)\s*,\s*(?:s|p)\.\s*(\d+)(?:\s*[–-]\s*(\d+))?(?:\])?",
+        r"(?i)(?:\[)?(?<source>[\p{L}\p{N}_.-]+)\s*,\s*(?:s|p)\.\s*(?<pages>\d+(?:\s*[–-]\s*\d+)?(?:\s*,\s*\d+(?:\s*[–-]\s*\d+)?)*)(?:\])?",
     )
     .expect("valid page reference regex")
 });
@@ -19,11 +33,21 @@ static PAGE_REF_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new
 struct ScopeFrontmatter {
     #[serde(default)]
     source_scope: Option<String>,
+    #[serde(default)]
+    source_scope_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RevisionCoverageReport {
     pub scope: Option<String>,
+    /// `declaration`, `page-citations` or `null` when missing (legacy strict).
+    pub source_scope_mode: Option<String>,
+    /// Scope syntax, sources, sections, ranges, overlaps, out-of-scope
+    /// references and non-zero citations all hold. Independent of page drift.
+    pub scope_declaration_passed: bool,
+    /// Every page of every declared scope is cited. Declaration mode can pass
+    /// while this is false; no full page coverage is claimed in that case.
+    pub coverage_passed: bool,
     pub issues: Vec<String>,
     pub passed: bool,
 }
@@ -37,16 +61,24 @@ impl RevisionCoverageReport {
         if let Some(scope) = &self.scope {
             out.push_str(&format!("Scope: `{scope}`\n\n"));
         }
+        if let Some(mode) = &self.source_scope_mode {
+            out.push_str(&format!("Mode: `{mode}`\n\n"));
+        }
         out.push_str(&format!(
             "Result: **{}**\n\n",
             if self.passed { "PASS" } else { "FAIL" }
         ));
-        if self.issues.is_empty() {
-            out.push_str("Every page in the declared scope is cited.\n");
-        } else {
-            for issue in &self.issues {
-                out.push_str(&format!("- {issue}\n"));
+        if self.source_scope_mode.as_deref() == Some("declaration") {
+            if self.coverage_passed {
+                out.push_str("Scope declaration passed; every scoped page is cited.\n");
+            } else {
+                out.push_str("Scope declaration passed; full page coverage is not claimed.\n");
             }
+        } else if self.issues.is_empty() {
+            out.push_str("Every page in the declared scope is cited.\n");
+        }
+        for issue in &self.issues {
+            out.push_str(&format!("- {issue}\n"));
         }
         std::fs::write(path, out).map_err(|error| crate::error::io(path, error))
     }
@@ -65,31 +97,84 @@ struct Scope {
 }
 
 pub fn revision_coverage_report(inventory: &Inventory, markdown: &str) -> RevisionCoverageReport {
-    let scope = frontmatter(markdown).and_then(|value| value.source_scope);
-    let issues = revision_coverage_issues(inventory, markdown);
+    let frontmatter = frontmatter(markdown);
+    let scope = frontmatter
+        .as_ref()
+        .and_then(|value| value.source_scope.clone());
+    let mode_value = frontmatter
+        .as_ref()
+        .and_then(|value| value.source_scope_mode.as_deref());
+    let mode = parse_mode(mode_value);
+    let (scope_issues, missing_issues, coverage_passed) = scope_evaluation(inventory, markdown);
+    let mut issues = scope_issues.clone();
+    if mode == SourceScopeMode::PageCitations {
+        issues.extend(missing_issues);
+    }
+    issues.sort();
+    issues.dedup();
     RevisionCoverageReport {
         scope,
+        source_scope_mode: mode_value.map(|_| mode_name(mode).to_string()),
+        scope_declaration_passed: scope_issues.is_empty(),
+        coverage_passed,
         passed: issues.is_empty(),
         issues,
     }
 }
 
+/// Strict page-citation issues for the legacy API. The mode in frontmatter is
+/// honoured: a declaration guide does not fail for uncited pages.
 pub fn revision_coverage_issues(inventory: &Inventory, markdown: &str) -> Vec<String> {
+    revision_coverage_report(inventory, markdown).issues
+}
+
+fn mode_name(mode: SourceScopeMode) -> &'static str {
+    match mode {
+        SourceScopeMode::Declaration => "declaration",
+        SourceScopeMode::PageCitations => "page-citations",
+    }
+}
+
+/// Missing mode keeps the strict legacy behavior; `guide_status` reports the
+/// migration hint for guides without an explicit mode.
+fn parse_mode(value: Option<&str>) -> SourceScopeMode {
+    match value {
+        Some("declaration") => SourceScopeMode::Declaration,
+        _ => SourceScopeMode::PageCitations,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedScope {
+    source: String,
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Citation {
+    start: usize,
+    end: usize,
+    in_scope: bool,
+}
+
+/// Scope syntax, source/section identity, ranges, overlaps, out-of-scope
+/// references and the zero-citation rule. Uncited pages are not evaluated here.
+fn scope_evaluation(inventory: &Inventory, markdown: &str) -> (Vec<String>, Vec<String>, bool) {
     let mut issues = Vec::new();
-    let frontmatter = frontmatter(markdown);
-    let Some(scope_text) = frontmatter.and_then(|value| value.source_scope) else {
-        issues.push(
-            "revision/organiser frontmatter must declare source_scope, e.g. \"PD2:26-29\""
-                .to_string(),
+    let Some(scope_text) = frontmatter(markdown).and_then(|value| value.source_scope) else {
+        return (
+            vec![
+                "revision/organiser frontmatter must declare source_scope, e.g. \"PD2:26-29\""
+                    .to_string(),
+            ],
+            Vec::new(),
+            false,
         );
-        return issues;
     };
     let scopes = match parse_scopes(&scope_text) {
         Ok(scopes) => scopes,
-        Err(error) => {
-            issues.push(error);
-            return issues;
-        }
+        Err(error) => return (vec![error], Vec::new(), false),
     };
     let mut known = Vec::new();
     for source in &inventory.sources {
@@ -99,6 +184,7 @@ pub fn revision_coverage_issues(inventory: &Inventory, markdown: &str) -> Vec<St
             &source.headings,
         ));
     }
+    let mut resolved = Vec::new();
     for scope in &scopes {
         let Some((_, pages, headings)) = known.iter().find(|(id, _, _)| id == &scope.source) else {
             issues.push(format!(
@@ -127,50 +213,143 @@ pub fn revision_coverage_issues(inventory: &Inventory, markdown: &str) -> Vec<St
             ));
             continue;
         }
-        let mut cited = vec![false; end - start + 1];
-        let mut saw_reference = false;
-        for capture in PAGE_REF_RE.captures_iter(markdown) {
-            let source = capture[1].trim().to_string();
-            if source != scope.source {
-                continue;
-            }
-            saw_reference = true;
-            let reference_start = capture[2].parse::<usize>().unwrap_or(0);
-            let reference_end = capture
-                .get(3)
-                .and_then(|value| value.as_str().parse::<usize>().ok())
-                .unwrap_or(reference_start);
-            if reference_start < start || reference_end > end || reference_end < reference_start {
+        resolved.push(ResolvedScope {
+            source: scope.source.clone(),
+            start,
+            end,
+        });
+    }
+
+    // Overlaps are never silently merged; report each conflicting pair once.
+    for (index, left) in resolved.iter().enumerate() {
+        for right in resolved.iter().skip(index + 1) {
+            if left.source == right.source && left.start <= right.end && right.start <= left.end {
                 issues.push(format!(
-                    "reference {}:{}-{} falls outside source_scope {}:{}-{}",
-                    source, reference_start, reference_end, scope.source, start, end
+                    "overlapping source_scope entries for {}:{}-{} and {}:{}-{}",
+                    left.source, left.start, left.end, right.source, right.start, right.end
                 ));
-                continue;
-            }
-            for page in reference_start..=reference_end {
-                cited[page - start] = true;
             }
         }
-        if !saw_reference {
+    }
+
+    let mut citations = std::collections::BTreeMap::<String, Vec<Citation>>::new();
+    for (source, start, end) in body_citations(markdown) {
+        let declared = resolved
+            .iter()
+            .filter(|scope| scope.source == source)
+            .collect::<Vec<_>>();
+        if declared.is_empty() {
+            if known.iter().any(|(id, _, _)| id == &source) {
+                issues.push(format!(
+                    "reference {source}:{start}-{end} has no source_scope entry"
+                ));
+            } else {
+                issues.push(format!(
+                    "body reference references unknown source {source:?}"
+                ));
+            }
+            citations.entry(source).or_default().push(Citation {
+                start,
+                end,
+                in_scope: false,
+            });
+            continue;
+        }
+        let in_scope = declared
+            .iter()
+            .any(|scope| start >= scope.start && end <= scope.end && start <= end);
+        if !in_scope {
+            let ranges = declared
+                .iter()
+                .map(|scope| format!("{}:{}:{}", scope.source, scope.start, scope.end))
+                .collect::<Vec<_>>()
+                .join(", ");
+            issues.push(format!(
+                "reference {source}:{start}-{end} falls outside source_scope {ranges}"
+            ));
+        }
+        citations.entry(source).or_default().push(Citation {
+            start,
+            end,
+            in_scope,
+        });
+    }
+
+    for scope in &resolved {
+        let has_citation = citations
+            .get(&scope.source)
+            .is_some_and(|rows| rows.iter().any(|citation| citation.in_scope));
+        if !has_citation {
             issues.push(format!(
                 "no page references for scoped source {}",
                 scope.source
             ));
-            continue;
+        }
+    }
+
+    let mut coverage_passed = true;
+    let mut missing_issues = Vec::new();
+    for scope in &resolved {
+        let mut cited = vec![false; scope.end - scope.start + 1];
+        for citation in citations
+            .get(&scope.source)
+            .into_iter()
+            .flatten()
+            .filter(|citation| citation.in_scope)
+        {
+            for page in citation.start..=citation.end.min(scope.end) {
+                if page >= scope.start {
+                    cited[page - scope.start] = true;
+                }
+            }
         }
         let missing = cited
             .iter()
             .enumerate()
-            .filter_map(|(index, seen)| (!seen).then_some(start + index))
+            .filter_map(|(index, seen)| (!seen).then_some(scope.start + index))
             .collect::<Vec<_>>();
         if !missing.is_empty() {
-            issues.push(format!(
+            coverage_passed = false;
+            missing_issues.push(format!(
                 "source_scope {}:{}-{} has uncited pages: {missing:?}",
-                scope.source, start, end
+                scope.source, scope.start, scope.end
             ));
         }
     }
-    issues
+    (issues, missing_issues, coverage_passed)
+}
+
+/// Parse body citation tokens, including lists such as `[PD2, s. 6, 19–20]`.
+fn body_citations(markdown: &str) -> Vec<(String, usize, usize)> {
+    let mut out = Vec::new();
+    let mut fenced = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        for capture in PAGE_REF_RE.captures_iter(line) {
+            let source = capture["source"].trim().to_string();
+            for token in capture["pages"].split(',') {
+                let token = token.trim();
+                let (start, end) = match token.split_once(['–', '-']) {
+                    Some((start, end)) => (start.trim(), end.trim()),
+                    None => (token, token),
+                };
+                let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>()) else {
+                    continue;
+                };
+                if start > 0 && end >= start {
+                    out.push((source.clone(), start, end));
+                }
+            }
+        }
+    }
+    out
 }
 
 fn resolve_section(
@@ -432,10 +611,119 @@ mod tests {
         assert!(
             issues
                 .iter()
-                .any(|issue| issue.contains("outside source_scope"))
+                .any(|issue| issue.contains("falls outside source_scope"))
         );
+        assert!(issues.iter().any(|issue| issue.contains("unknown source")));
         let markdown = guide("PD0:1-2", "[PD0, s. 1–2]");
         let issues = revision_coverage_issues(&inventory(), &markdown);
         assert!(issues.iter().any(|issue| issue.contains("unknown source")));
+    }
+
+    fn declaration_guide(scope: &str, refs: &str) -> String {
+        format!(
+            "---\ntitle: Test\nsource_scope: \"{scope}\"\nsource_scope_mode: declaration\n---\n\n{refs}\n"
+        )
+    }
+
+    #[test]
+    fn declaration_accepts_uncited_pages_but_not_zero_citations() {
+        let markdown = declaration_guide("PD2:26-29", "Only [PD2, s. 26].");
+        let report = revision_coverage_report(&inventory(), &markdown);
+        assert!(report.passed, "{report:?}");
+        assert!(report.scope_declaration_passed, "{report:?}");
+        assert!(!report.coverage_passed, "{report:?}");
+        assert_eq!(report.source_scope_mode.as_deref(), Some("declaration"));
+
+        let markdown = declaration_guide("PD2:26-29", "No citations here.");
+        let report = revision_coverage_report(&inventory(), &markdown);
+        assert!(!report.passed, "{report:?}");
+        assert!(!report.scope_declaration_passed, "{report:?}");
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.contains("no page references")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn declaration_never_claims_full_page_coverage() {
+        let markdown = declaration_guide("PD2:26-29", "Only [PD2, s. 26].");
+        let report = revision_coverage_report(&inventory(), &markdown);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("coverage.md");
+        report.write_markdown(&path).expect("write");
+        let rendered = std::fs::read_to_string(path).expect("read");
+        assert!(rendered.contains("full page coverage is not claimed"));
+        assert!(!rendered.contains("Every page in the declared scope is cited"));
+    }
+
+    #[test]
+    fn page_citations_mode_missing_mode_stays_strict() {
+        let markdown = guide("PD2:26-29", "Only [PD2, s. 26].");
+        let report = revision_coverage_report(&inventory(), &markdown);
+        assert!(!report.passed, "{report:?}");
+        assert!(!report.coverage_passed, "{report:?}");
+        assert_eq!(report.source_scope_mode, None);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.contains("uncited pages"))
+        );
+    }
+
+    #[test]
+    fn overlapping_scopes_are_rejected() {
+        let markdown = guide("PD2:26-29, PD2:28-30", "[PD2, s. 26–30].");
+        let report = revision_coverage_report(&inventory(), &markdown);
+        assert!(!report.passed, "{report:?}");
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.contains("overlapping source_scope")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn body_citation_lists_mark_every_listed_page() {
+        let markdown = guide("PD2:26, PD2:28-29", "Bkz. [PD2, s. 26, 28–29].");
+        let report = revision_coverage_report(&inventory(), &markdown);
+        assert!(report.passed, "{report:?}");
+        assert!(report.coverage_passed, "{report:?}");
+    }
+
+    #[test]
+    fn a_citation_without_any_scope_entry_fails() {
+        let markdown =
+            "---\ntitle: Test\nsource_scope: \"PD2:26-29\"\n---\n\n[PD2, s. 26] [PD0, s. 1].\n";
+        let mut inventory = inventory();
+        inventory.sources.push(crate::inventory::SourceInventory {
+            path: "PD0.pdf".to_string(),
+            filename: "PD0.pdf".to_string(),
+            title: "PD0".to_string(),
+            pages: 10,
+            chars: 0,
+            words: 0,
+            low_text_threshold: 120,
+            source_digest: None,
+            low_text_pages: Vec::new(),
+            headings: Vec::new(),
+            layout: None,
+            sections: Vec::new(),
+            page_map: Vec::new(),
+        });
+        let report = revision_coverage_report(&inventory, markdown);
+        assert!(!report.passed, "{report:?}");
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.contains("has no source_scope entry")),
+            "{report:?}"
+        );
     }
 }
