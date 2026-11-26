@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "guide": "<slug>",
+  "content_hash": "<blake3 of guides/<slug>/guide.md>",
+  "reviewed_at": "<ISO-8601 timestamp>",
+  "reviewed_by": "<human reviewer>",
+  "approvals": {
+    "factual_accuracy_source_refs": false,
+    "coverage_audit": false,
+    "tables": false,
+    "visuals": false
+  },
+  "notes": ""
+}

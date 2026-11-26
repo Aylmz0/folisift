@@ -11,7 +11,7 @@ VISUAL_BASELINE ?= tests/baselines/pd0-pd1.pdf
 CLEAN_BASELINE ?= tests/baselines/clean-preview.pdf
 VISUAL_PAGES ?= 1,4,8,12,18,23
 
-.PHONY: acceptance feedback-v2 feedback-v3 feedback-v4 feedback-v4-agent-p0 feedback-v4-agent visuals-v5 help build check verify audit dep-audit toc-check reading-order-check component-contrast-check component-contrast-strict production-report revision revision-check type-check palette-check style-audit exam-check genre-check genre-visual genre-capture d2-pdf-check d2-pdf-capture package-check doctor parity parity-capture visual visual-capture diagram diagram-status package test fmt clippy clippy-ocr analyze pages scaffold offline-exam
+.PHONY: acceptance feedback-v2 feedback-v3 feedback-v4 feedback-v4-agent-p0 feedback-v4-agent visuals-v5 feedback-v6 help build check verify audit dep-audit toc-check reading-order-check component-contrast-check component-contrast-strict production-report revision revision-check type-check palette-check style-audit exam-check genre-check genre-visual genre-capture d2-pdf-check d2-pdf-capture package-check doctor parity parity-capture visual visual-capture diagram diagram-status package test fmt clippy clippy-ocr analyze pages scaffold offline-exam
 
 help:
 	@echo "make acceptance # one-command release gate (tests, audits, QA, doctor)"
@@ -21,6 +21,7 @@ help:
 	@echo "make feedback-v4-agent-p0 # v4AGENT P0 checks"
 	@echo "make feedback-v4-agent # v4AGENT full matrix"
 	@echo "make visuals-v5  # A-V5 source visual pipeline acceptance checks"
+	@echo "make feedback-v6 # portable v6 contract and build gates"
 	@echo "make build      # guide PDF"
 	@echo "make check      # build + coverage gate"
 	@echo "make verify     # check + layout audit + pdfinfo"
@@ -73,6 +74,10 @@ feedback-v4-agent-p0:
 feedback-v4-agent:
 	cargo build -q -p folisift-cli
 	FOLISIFT_BIN=$(CURDIR)/target/debug/folisift python3 scripts/check-feedback-v4-agent.py --scope all
+
+feedback-v6:
+	cargo build -q -p folisift-cli
+	python3 scripts/check-feedback-v6.py
 
 visuals-v5:
 	cargo build -q -p folisift-cli

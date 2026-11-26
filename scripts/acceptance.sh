@@ -54,5 +54,6 @@ run feedback-v3 python3 scripts/check-feedback-v3.py
 run feedback-v4 python3 scripts/check-feedback-v4.py
 run feedback-v4-agent make feedback-v4-agent
 run visuals-v5 make visuals-v5
+run feedback-v6 make feedback-v6
 
 printf '{"acceptance":true,"checks":[%s]}\n' "$(IFS=,; echo "${json[*]}")"

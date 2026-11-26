@@ -9,7 +9,7 @@ ARCH="$(uname -m)"
 NAME="folisift-v${VERSION}-linux-${ARCH}"
 STAGE="target/package/${NAME}"
 
-cargo build --release -p folisift-cli
+cargo build --release -p folisift-cli --features ocr-tesseract
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
@@ -18,6 +18,15 @@ cp -R styles domains "$STAGE/"
 mkdir -p "$STAGE/templates"
 cp -R templates/fonts "$STAGE/templates/"
 cp LICENSE THIRD_PARTY_NOTICES.md PDFIUM-LICENSE.txt "$STAGE/"
+
+TESSDATA="${FOLISIFT_TESSDATA_DIR:-data/tessdata}"
+if [ -f "${TESSDATA}/tur.traineddata" ]; then
+  mkdir -p "$STAGE/tessdata"
+  cp "${TESSDATA}/tur.traineddata" "$STAGE/tessdata/"
+  (cd "$STAGE/tessdata" && sha256sum tur.traineddata > tur.traineddata.sha256)
+else
+  echo "warning: verified tur.traineddata not found at ${TESSDATA}; local OCR will be unavailable" >&2
+fi
 
 MODEL_DIR="${FOLISIFT_MODEL_DIR:-models/potion-multilingual-128M-int8}"
 if [ -d "${MODEL_DIR}" ]; then

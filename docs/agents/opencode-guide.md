@@ -103,6 +103,12 @@ The following are never auto-approved:
 - visual/pedagogical quality of figures;
 - release tag and push.
 
+These approvals are recorded in `data/quality-review.json` (schema 1). It
+contains `guide`, `content_hash`, `reviewed_at`, `reviewed_by`, and
+`approvals` for `factual_accuracy_source_refs`, `coverage_audit`, `tables` and
+`visuals`. An automated PASS is necessary but not sufficient for release; the
+file is a release gate, not a build gate. See `data/quality-review.example.json`.
+
 ## MCP surface
 
 | Tool/resource | Use |
