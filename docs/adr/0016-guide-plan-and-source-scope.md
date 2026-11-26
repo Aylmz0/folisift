@@ -22,16 +22,31 @@ guide hard to audit and invites false coverage claims.
    `source_scope_mode`. The plan records the parsed values and stable
    inventory/content/config digests; it never silently overwrites frontmatter.
 3. `declaration` and `page-citations` are separate modes. Missing mode keeps
-   the strict legacy behavior; `page-citations` rejects a guide with no page
-   citation. A generated scope sentence is not evidence.
+   the strict legacy behavior; both modes reject malformed syntax, unknown
+   sources/sections, out-of-range entries, overlapping scopes for one source,
+   out-of-scope body references and zero citations for a scoped source. In
+   `declaration`, uncited pages inside a valid scope are evidence but not
+   failure; `page-citations` requires every scoped page. The two results are
+   reported separately as `scope_declaration_passed` and `coverage_passed`, and
+   declaration mode never claims full page coverage. A generated scope sentence
+   is not evidence.
 4. Structure policy is explicit: `a-g`, IMRAD/soap/literature/brief and IRAC
    place source headings in the guide; selective genres keep them `PlanOnly`
    and gate on source scope instead of course coverage.
-5. TODO items are the sole TODO authority. Sources without usable headings get
-   a visible intro TODO; plan-only source headings do not become guide sections.
+5. TODO items are the sole TODO authority. Skeletons emit
+   `<!-- TODO: source=... section=... page=... -->` markers instead of
+   placeholder prose or invented `[SOURCE, s. 1]` citations. `page=0` means the
+   page is not known yet. HTML comments (including TODO markers) never count as
+   body characters; TODO-only sections are empty coverage rows and appear in
+   `todo_sections`. Sources without usable headings get a visible intro TODO;
+   plan-only source headings do not become guide sections.
 6. Preparing an existing guide preserves host content and visual decisions
-   byte-for-byte. A digest mismatch reports a stale plan; it is advisory and
-   never silently rewrites the guide.
+   byte-for-byte. First prepare writes `data/guide-plan.json` and, if absent, an
+   empty valid `data/visual-audit.json`. A digest mismatch reports a stale plan;
+   it is advisory and never silently rewrites the guide. Build uses only a
+   digest-matching plan for expected H1/TOC/TODO/A–G slot reports; stale or
+   absent plans retain legacy Markdown-derived behavior. A missing
+   `source_scope_mode` is reported by `guide_status` as a migration hint.
 
 ## Consequences
 

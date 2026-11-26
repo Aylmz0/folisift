@@ -481,6 +481,25 @@ Use the scripts; do not redo their work manually.
 delivery. It checks top-level section numbers and fuzzy heading matches;
 tables, figures, formulas and examples still require manual review in G.
 
+### TODO markers
+
+Generated skeletons leave actionable work as HTML comments, never as placeholder
+prose or invented citations:
+
+```markdown
+<!-- TODO: source=PD2 section=2.18 page=26 -->
+```
+
+`page=0` means the source page is not known yet. TODO markers and other HTML
+comments do not contribute body characters; a section containing only TODO
+markers is an empty coverage row and is listed in `todo_sections`, not
+`weak_sections`. The host replaces each marker with sourced prose before a
+checked build. `data/guide-plan.json` is a derived snapshot with stable
+inventory/content/config digests; `prepare_guide` writes it on first prepare,
+preserves host content on later prepares and reports a stale plan as advisory.
+A digest-matching plan supplies the expected H1/TOC/TODO/A–G slot report;
+stale or absent plans use legacy Markdown-derived expectations.
+
 ### Performance rules (avoid the slow loop)
 
 - Extract text **once**; reuse the JSON.
@@ -504,14 +523,18 @@ source_scope: "PD2:section:3.4"
 ```
 
 Every page in the scope must be cited at least once with `[PD2, s. 27]` or
-`[PD2, s. 26–29]` when `source_scope_mode: "page-citations"` is set. English
-decks may use `p.`; Turkish decks use `s.`. With `source_scope_mode:
-"declaration"` the declared range is only an intent: uncited pages are allowed,
-but zero citations still fail and no full page coverage is claimed. A missing
-mode keeps the strict legacy behavior. The generated scope sentence is not
-citation evidence. A `section:` entry expands to the heading's page through the
-page before the next non-descendant heading, or to the source end. A reference
-outside the scope, an unknown source or an unknown section fails the build.
+`[PD2, s. 26–29]` when `source_scope_mode: "page-citations"` is set. Citation
+lists such as `[PD2, s. 6, 19–20]` count every listed page. English decks may
+use `p.`; Turkish decks use `s.`. With `source_scope_mode: "declaration"` the
+declared range is only an intent: uncited pages are allowed, but zero citations
+for a scoped source still fail and no full page coverage is claimed. A missing
+mode keeps the strict legacy behavior and `guide_status` emits a migration
+hint. The generated scope sentence is not citation evidence. A `section:`
+entry expands to the heading's page through the page before the next
+non-descendant heading, or to the source end. Malformed entries, overlapping
+scopes for one source, out-of-range pages, unknown sources/sections and body
+references outside every declared scope fail the build. `scope_declaration_passed`
+and `coverage_passed` are reported separately.
 
 ## 10. QUALITY GATE CHECKLIST
 
