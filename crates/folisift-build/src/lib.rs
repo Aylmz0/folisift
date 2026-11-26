@@ -8,7 +8,9 @@ pub mod restyle;
 
 use std::path::{Path, PathBuf};
 
-use folisift_core::{Guide, StyleProfile, Workspace, gates as core_gates, version};
+use folisift_core::{
+    Guide, StyleProfile, Workspace, gates as core_gates, guide_plan::GuidePlan, version,
+};
 use folisift_parse::{
     AuditConfig, AuditOptions, CoverageManifest, GuideVisualReport, Inventory, LayoutAudit,
     VisualAudit, analyze_sources, check_coverage,
@@ -85,6 +87,7 @@ pub struct BuildOutcome {
     pub parse_cache_hit: bool,
     pub coverage_source: Option<String>,
     pub coverage_warning: Option<String>,
+    pub plan: PlanExpectationReport,
     pub gates: gates::GateReport,
 }
 
@@ -93,6 +96,215 @@ pub struct SectionPage {
     pub heading: String,
     pub page: usize,
     pub matched_outline: String,
+}
+
+/// Result of reading `data/guide-plan.json` against the current digests. A
+/// stale or malformed plan is advisory: hosts must fall back to legacy
+/// Markdown-derived expectations.
+#[derive(Debug, Clone)]
+pub struct PlanState {
+    pub path: PathBuf,
+    pub present: bool,
+    pub fresh: bool,
+    pub plan: Option<GuidePlan>,
+    pub warning: Option<String>,
+}
+
+impl PlanState {
+    fn absent(path: PathBuf, warning: Option<String>) -> Self {
+        Self {
+            path,
+            present: false,
+            fresh: false,
+            plan: None,
+            warning,
+        }
+    }
+}
+
+/// Expected H1/TOC/TODO/A–G slot report used by `qa_guide` and the build gate.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PlanExpectationReport {
+    /// `guide-plan` for a digest-matching plan, otherwise `legacy`.
+    pub source: String,
+    pub fresh: bool,
+    pub warning: Option<String>,
+    pub expected_h1: Vec<String>,
+    pub expected_toc: Vec<String>,
+    pub todo_sections: Vec<String>,
+    pub expected_todos: Vec<String>,
+    pub required_slots: Vec<String>,
+    pub missing_slots: Vec<String>,
+}
+
+/// Read the derived plan and check its stable digests without rewriting it.
+/// `inventory` may be supplied by the caller; otherwise the stored inventory
+/// file is used. Missing inventory makes the plan stale (legacy behavior).
+pub fn plan_state(guide: &Guide, markdown: &str, inventory: Option<&Inventory>) -> PlanState {
+    let path = guide.dir.join("data/guide-plan.json");
+    let Ok(plan) = GuidePlan::read(&path) else {
+        return PlanState::absent(
+            path,
+            Some("guide plan is absent or unreadable; using legacy expectations".to_string()),
+        );
+    };
+    let stored = if inventory.is_none() {
+        stored_inventory(guide)
+    } else {
+        None
+    };
+    let Some(inventory) = inventory.or(stored.as_ref()) else {
+        return PlanState {
+            path,
+            present: true,
+            fresh: false,
+            plan: None,
+            warning: Some(
+                "guide plan is stale: data/inventory.json is missing or does not match sources"
+                    .to_string(),
+            ),
+        };
+    };
+    let config_digest = config_digest(guide);
+    let stale = plan.guide != guide.slug
+        || plan.structure != guide.style().structure
+        || plan.stale(
+            &folisift_parse::guide_plan::inventory_digest(inventory),
+            blake3::hash(markdown.as_bytes()).to_hex().as_ref(),
+            config_digest.as_deref().unwrap_or_default(),
+        );
+    if stale {
+        PlanState {
+            path,
+            present: true,
+            fresh: false,
+            plan: None,
+            warning: Some(
+                "guide plan is stale; using legacy Markdown-derived expectations. Run `folisift guide-plan --action plan` to refresh it"
+                    .to_string(),
+            ),
+        }
+    } else {
+        PlanState {
+            path,
+            present: true,
+            fresh: true,
+            plan: Some(plan),
+            warning: None,
+        }
+    }
+}
+
+fn stored_inventory(guide: &Guide) -> Option<Inventory> {
+    let path = guide.inventory.as_ref()?;
+    let bytes = std::fs::read(path).ok()?;
+    let inventory: Inventory = serde_json::from_slice(&bytes).ok()?;
+    inventory
+        .matches_sources(&guide.sources)
+        .then_some(inventory)
+}
+
+fn config_digest(guide: &Guide) -> Option<String> {
+    let bytes = std::fs::read(guide.dir.join("config.json")).ok()?;
+    Some(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn sorted_unique(values: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut values = values.into_iter().collect::<Vec<_>>();
+    values.sort();
+    values.dedup();
+    values
+}
+
+/// Build the expectation report from a fresh plan, or from Markdown when the
+/// plan is stale/absent. Expected H1/TOC come from plan level-1 guide sections;
+/// TODO and slot lists stay consistent with the active coverage source.
+pub fn plan_expectations(
+    guide: &Guide,
+    markdown: &str,
+    state: &PlanState,
+) -> PlanExpectationReport {
+    let language = &guide.style().language;
+    let required_slots =
+        folisift_core::structures::scaffold_sections(&guide.style().structure, language)
+            .into_iter()
+            .map(|(title, _, _)| title)
+            .collect::<Vec<_>>();
+    let legacy_h1 = expected_h1_titles(markdown);
+    let legacy_toc = expected_toc_titles(markdown);
+    let actual_todos = folisift_parse::todo_sections(markdown);
+    if let Some(plan) = &state.plan {
+        let guide_sections = plan
+            .sections
+            .iter()
+            .filter(|section| {
+                section.placement == folisift_core::guide_plan::SectionPlacement::Guide
+            })
+            .collect::<Vec<_>>();
+        let level_one = || {
+            guide_sections
+                .iter()
+                .filter(|section| section.level <= 1)
+                .map(|section| section.title.clone())
+        };
+        let expected_h1 = sorted_unique(level_one());
+        let expected_toc = if expected_h1.is_empty() {
+            legacy_toc.clone()
+        } else {
+            expected_h1.clone()
+        };
+        let slot_titles = guide_sections
+            .iter()
+            .filter(|section| section.required_by.as_deref() == Some(plan.structure.as_str()))
+            .map(|section| section.title.clone())
+            .collect::<Vec<_>>();
+        let missing_slots = required_slots
+            .iter()
+            .filter(|title| !slot_titles.iter().any(|slot| slot == *title))
+            .cloned()
+            .collect::<Vec<_>>();
+        return PlanExpectationReport {
+            source: "guide-plan".to_string(),
+            fresh: true,
+            warning: state.warning.clone(),
+            expected_h1: if expected_h1.is_empty() {
+                legacy_h1
+            } else {
+                expected_h1
+            },
+            expected_toc,
+            todo_sections: actual_todos,
+            expected_todos: sorted_unique(plan.todos.iter().map(|todo| todo.section_id.clone())),
+            required_slots,
+            missing_slots,
+        };
+    }
+    let headings = markdown
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("## "))
+        .map(str::trim)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let missing_slots = required_slots
+        .iter()
+        .filter(|title| {
+            !headings
+                .iter()
+                .any(|heading| heading.contains(title.as_str()))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    PlanExpectationReport {
+        source: "legacy".to_string(),
+        fresh: false,
+        warning: state.warning.clone(),
+        expected_h1: legacy_h1,
+        expected_toc: legacy_toc,
+        todo_sections: actual_todos.clone(),
+        expected_todos: actual_todos,
+        required_slots,
+        missing_slots,
+    }
 }
 
 fn record_failure(report: &mut gates::GateReport, name: &str, messages: Vec<String>) {
@@ -158,6 +370,8 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
         None => guide.output.clone(),
     };
     let markdown = std::fs::read_to_string(&content_path)?;
+    let plan_state = plan_state(&guide, &markdown, None);
+    let expectations = plan_expectations(&guide, &markdown, &plan_state);
     let incremental = incremental_report(&guide, &markdown)?;
     let style = guide.style();
     let source_names = guide
@@ -222,10 +436,19 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
         }
         let mut audit_config = audit_config_for(workspace, &style)?;
         apply_audit_policy(&mut audit_config.options, &guide);
-        let expected_h1 = expected_h1_titles(&markdown);
+        let expected_h1 = if expectations.fresh && !expectations.expected_h1.is_empty() {
+            expectations.expected_h1.clone()
+        } else {
+            expected_h1_titles(&markdown)
+        };
+        let expected_toc = if expectations.fresh && !expectations.expected_toc.is_empty() {
+            expectations.expected_toc.clone()
+        } else {
+            expected_toc_titles(&markdown)
+        };
         audit_config = audit_config
             .with_expected_h1(expected_h1)
-            .with_expected_toc(expected_toc_titles(&markdown));
+            .with_expected_toc(expected_toc);
         match folisift_parse::audit_pdf_with_config(audit_path, None, audit_config) {
             Ok(report) => {
                 if !report.passed && report.issues.is_empty() {
@@ -702,6 +925,7 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
         parse_cache_hit,
         coverage_source,
         coverage_warning,
+        plan: expectations,
         gates: gate_report,
     })
 }
@@ -927,6 +1151,7 @@ pub async fn qa(workspace: &Workspace, slug: &str) -> Result<serde_json::Value> 
         "coverage": outcome.coverage,
         "coverage_source": outcome.coverage_source,
         "coverage_warning": outcome.coverage_warning,
+        "plan": outcome.plan,
         "audit": audit,
         "visual": outcome.visual,
         "cards": {
@@ -1269,8 +1494,53 @@ impl Drop for StagedPdf {
 
 #[cfg(test)]
 mod tests {
-    use super::{attribute_sections, count_files, fail_with_draft};
+    use super::{attribute_sections, count_files, fail_with_draft, plan_expectations, plan_state};
     use crate::gates::{GateReport, GateResult, GateStatus};
+
+    fn fixture_guide(
+        root: &std::path::Path,
+        markdown: &str,
+        structure: &str,
+    ) -> folisift_core::Guide {
+        let workspace = folisift_core::Workspace::open(root).expect("workspace");
+        let dir = root.join("guides/demo");
+        std::fs::create_dir_all(dir.join("data")).expect("guide dir");
+        std::fs::create_dir_all(root.join("sources")).expect("sources dir");
+        std::fs::write(root.join("sources/PD0.pdf"), b"%PDF fixture").expect("source");
+        let config = serde_json::json!({
+            "schema_version": 3,
+            "slug": "demo",
+            "title": "Demo",
+            "language": "tr",
+            "content": "guide.md",
+            "output": "../../output/demo.pdf",
+            "sources": ["../../sources/PD0.pdf"],
+            "inventory": "data/inventory.json",
+            "theme": "paper",
+            "style": { "structure": structure, "language": "tr" },
+            "style_rationale": "fixture",
+        });
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_string_pretty(&config).expect("config"),
+        )
+        .expect("write config");
+        std::fs::write(dir.join("guide.md"), markdown).expect("write guide");
+        folisift_core::Guide::load(&workspace, "demo").expect("load guide")
+    }
+
+    fn empty_inventory() -> folisift_parse::Inventory {
+        folisift_parse::Inventory {
+            generated_at: "now".to_string(),
+            low_text_threshold: 120,
+            sources: Vec::new(),
+            totals: folisift_parse::Totals {
+                pages: 0,
+                words: 0,
+                low_text_pages: 0,
+            },
+        }
+    }
 
     #[test]
     fn chapter_directives_define_expected_bookmarks_and_toc() {
@@ -1332,6 +1602,65 @@ mod tests {
         .await
         .expect_err("invalid combination");
         assert!(error.to_string().contains("all_gates requires check=true"));
+    }
+
+    #[test]
+    fn fresh_plan_supplies_expected_h1_toc_todos_and_slots() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let markdown = "---\ntitle: Demo\n---\n::: chapter title=\"Hazırlık\" toc=\"Bölüm 0 — Hazırlık\"\n:::\n\n<!-- audit -->\n## A\n\n<!-- TODO: source=PD0 section=a page=0 -->\n";
+        let guide = fixture_guide(root.path(), markdown, "imrad");
+        let inventory = empty_inventory();
+        let plan = folisift_parse::guide_plan::build_guide_plan(
+            "demo",
+            "imrad",
+            &inventory,
+            markdown,
+            &guide.dir.join("config.json"),
+        )
+        .expect("plan");
+        plan.write(&guide.dir.join("data/guide-plan.json"))
+            .expect("write plan");
+
+        let state = plan_state(&guide, markdown, Some(&inventory));
+        assert!(state.fresh, "{:?}", state.warning);
+        let report = plan_expectations(&guide, markdown, &state);
+        assert_eq!(report.source, "guide-plan");
+        assert_eq!(report.expected_h1, vec!["Bölüm 0 — Hazırlık"]);
+        assert_eq!(report.expected_toc, vec!["Bölüm 0 — Hazırlık"]);
+        assert_eq!(report.todo_sections, vec!["A"]);
+        assert!(report.expected_todos.iter().any(|id| id.contains("a")));
+        assert!(!report.required_slots.is_empty());
+        assert!(!report.missing_slots.is_empty());
+
+        let changed = format!("{markdown}\nextra host prose\n");
+        let stale = plan_state(&guide, &changed, Some(&inventory));
+        assert!(!stale.fresh);
+        assert!(
+            stale
+                .warning
+                .as_deref()
+                .is_some_and(|hint| hint.contains("stale"))
+        );
+        let legacy = plan_expectations(&guide, &changed, &stale);
+        assert_eq!(legacy.source, "legacy");
+    }
+
+    #[test]
+    fn absent_plan_uses_legacy_expectations() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let markdown = "::: chapter title=\"Hazırlık\"\n:::\n## 1.1 Giriş\ntext\n";
+        let guide = fixture_guide(root.path(), markdown, "a-g");
+        let inventory = empty_inventory();
+        let state = plan_state(&guide, markdown, Some(&inventory));
+        assert!(!state.present);
+        assert!(!state.fresh);
+        assert_eq!(
+            state.warning.as_deref(),
+            Some("guide plan is absent or unreadable; using legacy expectations")
+        );
+        let report = plan_expectations(&guide, markdown, &state);
+        assert_eq!(report.source, "legacy");
+        assert_eq!(report.expected_h1, vec!["Hazırlık"]);
     }
 
     #[test]
