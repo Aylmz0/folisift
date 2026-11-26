@@ -230,6 +230,17 @@ fn markdown_to_typst_with(markdown: &str, config: &RenderConfig) -> Result<Strin
                             message: "pagebreak takes no attributes".to_string(),
                         });
                     }
+                    if lines[index + 1..]
+                        .iter()
+                        .find(|line| !line.trim().is_empty())
+                        .is_some_and(|line| line.trim() == ":::")
+                    {
+                        return Err(Error::Markdown {
+                            line: start_line,
+                            message: "pagebreak does not take a closing directive; write ::: pagebreak on one line"
+                                .to_string(),
+                        });
+                    }
                     out.push_str("\n#pagebreak()\n\n");
                     index += 1;
                     continue;
@@ -1880,6 +1891,29 @@ mod tests {
                 .expect("typst");
         assert!(typst.contains("#two_col["));
         assert!(typst.contains("#colbreak()"));
+        assert!(typst.contains("#pagebreak()"));
+    }
+
+    #[test]
+    fn pagebreak_closer_has_a_targeted_diagnostic() {
+        let error = markdown_to_typst("::: pagebreak\n:::\n").expect_err("must reject");
+        match error {
+            Error::Markdown { line, message } => {
+                assert_eq!(line, 1);
+                assert_eq!(
+                    message,
+                    "pagebreak does not take a closing directive; write ::: pagebreak on one line"
+                );
+            }
+            other => panic!("expected Markdown error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pagebreak_before_a_columns_closer_remains_valid() {
+        let typst =
+            markdown_to_typst("::: columns\nSol\n::: pagebreak\n:::\n").expect("nested pagebreak");
+        assert!(typst.contains("#two_col["));
         assert!(typst.contains("#pagebreak()"));
     }
 
