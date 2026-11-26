@@ -532,6 +532,8 @@ enum VisualCommand {
         #[arg(long)]
         candidate: Option<String>,
         #[arg(long)]
+        decision: Option<String>,
+        #[arg(long)]
         reason: Option<String>,
         #[arg(long)]
         reviewer: Option<String>,
@@ -2103,6 +2105,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 guide,
                 action,
                 candidate,
+                decision,
                 reason,
                 reviewer,
                 reviewed_at,
@@ -2118,99 +2121,41 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .await?
                 };
                 let store = folisift_parse::CandidateManifest::load_store(&guide.dir)?;
-                let mut pages = std::collections::BTreeSet::new();
-                for source in &inventory.sources {
-                    let id = source.filename.trim_end_matches(".pdf");
-                    for page in &source.low_text_pages {
-                        pages.insert(format!("{id}:{page}"));
-                    }
-                }
-                let mut candidate_reviews = Vec::new();
-                for source in &store.manifest.sources {
-                    for item in &source.candidates {
-                        if item.score < 30 {
-                            continue;
-                        }
-                        pages.insert(format!("{}:{}", item.source, item.page));
-                        candidate_reviews.push(folisift_parse::CandidateReview {
-                            source: item.source.clone(),
-                            page: item.page,
-                            candidate_id: item.id.clone(),
-                            bbox: item.bbox,
-                            reconstruction: item.reconstruction.kind.clone(),
-                            suggested_decision: item.suggested.clone(),
-                            decision: None,
-                            reason: item.reason.clone(),
-                            origin: "seed".to_string(),
-                            reviewed: false,
-                            review_status: "pending".to_string(),
-                            reviewed_by: None,
-                            reviewed_at: None,
-                            source_digest: Some(source.source_digest.clone()),
-                            candidate_scope: item.content_class.clone(),
-                            asset: None,
-                            hash: None,
-                            quality: None,
-                            extra: std::collections::BTreeMap::new(),
-                        });
-                    }
-                }
+                // Intentional pages are page numbers: they exempt that page on
+                // every source and are never attributed to the first source.
+                let intentional = guide
+                    .config
+                    .audit
+                    .as_ref()
+                    .map(|policy| policy.intentional_pages.clone())
+                    .unwrap_or_default();
+                let min_score = guide
+                    .config
+                    .audit
+                    .as_ref()
+                    .and_then(|policy| policy.visual_min_score)
+                    .unwrap_or(folisift_parse::VISUAL_DEFAULT_MIN_SCORE as u8)
+                    as u32;
+                let plan = folisift_parse::build_visual_plan(
+                    &guide.dir,
+                    &inventory,
+                    &store,
+                    &intentional,
+                    min_score,
+                );
                 let seed_path =
                     workspace.resolve_write(guide.dir.join("data/visual-audit.seed.json"))?;
+                let official_path = guide.visual_audit();
                 match action.as_str() {
                     "plan" => println!(
                         "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "guide": guide.slug,
-                            "expected_pages": pages.len(),
-                            "candidate_reviews": candidate_reviews.len(),
-                            "pages": pages.iter().take(20).collect::<Vec<_>>(),
-                        }))?
+                        serde_json::to_string_pretty(&folisift_parse::visual_plan_report(
+                            &guide.slug,
+                            &plan
+                        ))?
                     ),
                     "seed" => {
-                        let seed = folisift_parse::VisualAudit {
-                            schema_version: 2,
-                            source_pages: pages
-                                .iter()
-                                .filter_map(|key| {
-                                    let (source, page) = key.rsplit_once(':')?;
-                                    Some(folisift_parse::VisualEntry {
-                                        source: source.to_string(),
-                                        page: page.parse().ok()?,
-                                        decision: "describe".to_string(),
-                                        reason: Some(
-                                            "seed draft; inspect the source page".to_string(),
-                                        ),
-                                        asset: None,
-                                        crop: None,
-                                        caption: None,
-                                        alt: None,
-                                        hash: None,
-                                        local_only: false,
-                                        priority: None,
-                                        candidate_id: None,
-                                        asset_kind: None,
-                                        image_id: None,
-                                        bbox: None,
-                                        dpi: None,
-                                        pixel_width: None,
-                                        pixel_height: None,
-                                        effective_dpi: None,
-                                        relevance: None,
-                                        reconstruction: None,
-                                        redraw_kind: None,
-                                        schematic_of: None,
-                                        source_digest: None,
-                                        renderer: None,
-                                        quality: None,
-                                        quality_exception: false,
-                                        notes: None,
-                                        extra: std::collections::BTreeMap::new(),
-                                    })
-                                })
-                                .collect(),
-                            candidate_reviews,
-                        };
+                        let seed = folisift_parse::visual_seed_audit(&plan);
                         if let Some(parent) = seed_path.parent() {
                             std::fs::create_dir_all(parent)?;
                         }
@@ -2220,45 +2165,69 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "apply" => {
                         let text = std::fs::read_to_string(&seed_path)?;
                         let seed: folisift_parse::VisualAudit = serde_json::from_str(&text)?;
-                        for entry in &seed.source_pages {
-                            folisift_parse::VisualAudit::upsert(
-                                &guide.visual_audit(),
-                                entry.clone(),
-                            )?;
-                        }
-                        println!("{{\"applied\":true,\"pages\":{}}}", seed.source_pages.len());
+                        let outcome = folisift_parse::apply_seed(
+                            &official_path,
+                            &seed,
+                            &inventory,
+                            &plan,
+                            false,
+                        )?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "applied": outcome.applied,
+                                "pages": outcome.pages,
+                                "candidate_reviews": outcome.candidate_reviews,
+                                "pending": outcome.pending,
+                                "issues": outcome.issues,
+                            }))?
+                        );
                     }
                     "review" => {
                         let id = candidate.unwrap_or_default();
-                        let reason = reason.unwrap_or_default();
-                        let reviewer = reviewer.unwrap_or_default();
-                        let reviewed_at = reviewed_at.unwrap_or_default();
+                        let decision_value = decision.unwrap_or_default();
+                        let reason_value = reason.unwrap_or_default();
+                        let reviewer_value = reviewer.unwrap_or_default();
+                        let reviewed_at_value = reviewed_at.unwrap_or_default();
                         if id.is_empty()
-                            || reason.is_empty()
-                            || reviewer.is_empty()
-                            || reviewed_at.is_empty()
+                            || decision_value.is_empty()
+                            || reason_value.is_empty()
+                            || reviewer_value.is_empty()
+                            || reviewed_at_value.is_empty()
                         {
                             return Err(
-                                "visual review needs candidate, reason, reviewer and reviewed-at"
+                                "visual review needs candidate, decision, reason, reviewer and reviewed-at"
                                     .into(),
                             );
                         }
-                        let path = guide.visual_audit();
-                        let mut audit = folisift_parse::VisualAudit::load(&path)?;
-                        let review = audit
+                        let existing = folisift_parse::VisualAudit::load(&official_path)?
                             .candidate_reviews
-                            .iter_mut()
+                            .into_iter()
                             .find(|item| item.candidate_id == id)
                             .ok_or("candidate not found in visual audit")?;
-                        let decision = review.suggested_decision.clone();
-                        review.decision = Some(decision);
-                        review.reason = reason;
-                        review.reviewed = true;
-                        review.review_status = "reviewed".to_string();
-                        review.reviewed_by = Some(reviewer);
-                        review.reviewed_at = Some(reviewed_at);
-                        audit.save(&path)?;
-                        println!("{{\"reviewed\":\"{id}\"}}");
+                        let item = json!({
+                            "source": existing.source,
+                            "page": existing.page,
+                            "candidate_id": id,
+                            "decision": decision_value,
+                            "reason": reason_value,
+                        });
+                        let outcome = folisift_parse::review_visual_candidates(
+                            &official_path,
+                            &[item],
+                            &reviewer_value,
+                            &reviewed_at_value,
+                            &inventory,
+                            &plan,
+                            false,
+                        )?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "reviewed": outcome.reviewed,
+                                "issues": outcome.issues,
+                            }))?
+                        );
                     }
                     other => {
                         return Err(format!(
