@@ -1,6 +1,6 @@
 //! Deterministic PDF layout checks that do not need an LLM.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -50,6 +50,58 @@ pub struct OutlinePage {
     pub page: usize,
 }
 
+/// A resolved PDF outline destination. `y` is normalized to the same
+/// top-left-origin point space used by the layout audit.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct OutlineAnchor {
+    pub level: u8,
+    pub title: String,
+    pub page: usize,
+    pub y: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutViolationKind {
+    BodyFrame,
+    FooterCollision,
+    TableOverflow,
+    ImageOverflow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViolationSource {
+    Text,
+    Image,
+    Table,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct LayoutViolation {
+    pub page: usize,
+    pub kind: LayoutViolationKind,
+    pub bbox: crate::layout::Rect,
+    pub text: Option<String>,
+    pub source: ViolationSource,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct MissingGlyphDetail {
+    pub page: usize,
+    pub codepoint: u32,
+    pub font: Option<String>,
+    pub snippet: String,
+    pub bbox: Option<crate::layout::Rect>,
+    /// Required when `bbox` is `null`; explains why PDFium supplied no box.
+    pub reason: Option<String>,
+}
+
+/// Maximum number of per-occurrence glyph details retained in one report.
+pub const MISSING_GLYPH_DETAIL_LIMIT: usize = 100;
+/// Maximum number of layout violations retained in one report.
+pub const LAYOUT_VIOLATION_LIMIT: usize = 200;
+
 /// Read embedded image boxes for one page (1-based).
 pub fn image_boxes(path: &Path, page_number: usize) -> Result<Vec<ImageBox>> {
     pdfium::init(None)?;
@@ -90,6 +142,20 @@ pub fn image_boxes(path: &Path, page_number: usize) -> Result<Vec<ImageBox>> {
 
 /// Read PDF bookmarks as 1-based page anchors.
 pub fn outline_pages(path: &Path) -> Result<Vec<OutlinePage>> {
+    Ok(outline_anchors(path)?
+        .into_iter()
+        .map(|anchor| OutlinePage {
+            level: anchor.level,
+            title: anchor.title,
+            page: anchor.page,
+        })
+        .collect())
+}
+
+/// Read resolved PDF bookmarks, including destination Y in top-left-origin
+/// points. Entries without a page destination remain the responsibility of the
+/// full audit's bookmark diagnostics.
+pub fn outline_anchors(path: &Path) -> Result<Vec<OutlineAnchor>> {
     pdfium::init(None)?;
     let path_text = path.to_str().ok_or_else(|| Error::Parse {
         path: path.to_path_buf(),
@@ -104,17 +170,8 @@ pub fn outline_pages(path: &Path) -> Result<Vec<OutlinePage>> {
             path: path.to_path_buf(),
             message: error.to_string(),
         })?;
-    Ok(document
-        .outline()
-        .into_iter()
-        .filter_map(|entry| {
-            entry.page_index.map(|page| OutlinePage {
-                level: entry.level,
-                title: entry.title,
-                page: page as usize + 1,
-            })
-        })
-        .collect())
+    let outline = document.outline();
+    Ok(resolved_outline_anchors(&document, &outline))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +202,14 @@ pub struct UnderfilledPage {
     pub ratio: f64,
 }
 
+const DEFAULT_MARGIN_SIDE_MM: f64 = 16.5;
+const DEFAULT_MARGIN_TOP_MM: f64 = 16.0;
+const DEFAULT_MARGIN_BOTTOM_MM: f64 = 14.0;
+
+const fn mm_to_pt(mm: f64) -> f64 {
+    mm * 72.0 / 25.4
+}
+
 #[derive(Debug, Clone)]
 pub struct AuditOptions {
     pub margin_x_pt: f64,
@@ -159,9 +224,9 @@ pub struct AuditOptions {
 impl Default for AuditOptions {
     fn default() -> Self {
         Self {
-            margin_x_pt: 46.0,
-            margin_top_pt: 52.0,
-            margin_bottom_pt: 45.0,
+            margin_x_pt: mm_to_pt(DEFAULT_MARGIN_SIDE_MM),
+            margin_top_pt: mm_to_pt(DEFAULT_MARGIN_TOP_MM),
+            margin_bottom_pt: mm_to_pt(DEFAULT_MARGIN_BOTTOM_MM),
             min_font_pt: 6.0,
             max_line_chars: 0,
             intentional_pages: Vec::new(),
@@ -204,13 +269,76 @@ impl AuditOptions {
             })
             .unwrap_or_default();
         Self {
-            margin_x_pt: mm("margin_side_mm", 16.2),
-            margin_top_pt: mm("margin_top_mm", 18.3),
-            margin_bottom_pt: mm("margin_bottom_mm", 15.9),
+            margin_x_pt: mm("margin_side_mm", DEFAULT_MARGIN_SIDE_MM),
+            margin_top_pt: mm("margin_top_mm", DEFAULT_MARGIN_TOP_MM),
+            margin_bottom_pt: mm("margin_bottom_mm", DEFAULT_MARGIN_BOTTOM_MM),
             min_font_pt,
             max_line_chars,
             intentional_pages,
         }
+    }
+}
+
+/// Additive audit configuration for style geometry and render-plan
+/// expectations. Existing callers can continue using [`audit_pdf`] or
+/// [`audit_pdf_with`] unchanged.
+#[derive(Debug, Clone)]
+pub struct AuditConfig {
+    pub options: AuditOptions,
+    /// Header artifact band height in PDF points.
+    pub header_height_pt: f64,
+    /// Footer artifact band height in PDF points.
+    pub footer_height_pt: f64,
+    /// Expected level-1 bookmark titles from the guide/render plan. `None`
+    /// keeps standalone audit behavior; `Some` validates the complete set.
+    pub expected_h1: Option<Vec<String>>,
+    pub missing_glyph_detail_limit: usize,
+    pub layout_violation_limit: usize,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self::new(AuditOptions::default())
+    }
+}
+
+impl AuditConfig {
+    pub fn new(options: AuditOptions) -> Self {
+        Self {
+            header_height_pt: options.margin_top_pt,
+            footer_height_pt: options.margin_bottom_pt,
+            options,
+            expected_h1: None,
+            missing_glyph_detail_limit: MISSING_GLYPH_DETAIL_LIMIT,
+            layout_violation_limit: LAYOUT_VIOLATION_LIMIT,
+        }
+    }
+
+    /// Resolve the same margin/font policy as [`AuditOptions::from_tokens`]
+    /// plus explicit header/footer artifact bands.
+    pub fn from_tokens(tokens: &serde_json::Value) -> Self {
+        let options = AuditOptions::from_tokens(tokens);
+        let mm = |key: &str, default: f64| {
+            tokens
+                .get("layout")
+                .and_then(|value| value.get(key))
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(default)
+                .max(0.0)
+                * 72.0
+                / 25.4
+        };
+        Self {
+            header_height_pt: mm("header_height_mm", options.margin_top_pt * 25.4 / 72.0),
+            footer_height_pt: mm("footer_height_mm", options.margin_bottom_pt * 25.4 / 72.0),
+            options,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_expected_h1(mut self, titles: impl IntoIterator<Item = String>) -> Self {
+        self.expected_h1 = Some(titles.into_iter().collect());
+        self
     }
 }
 
@@ -241,9 +369,20 @@ pub struct LayoutAudit {
     pub figure_captions: usize,
     pub figure_caption_pages: Vec<usize>,
     pub image_overflow_pages: Vec<usize>,
+    pub layout_violations: Vec<LayoutViolation>,
+    pub layout_violations_truncated: bool,
+    pub footer_collision_pages: Vec<usize>,
+    pub table_overflow_pages: Vec<usize>,
     pub missing_glyphs: usize,
+    pub missing_glyph_details: Vec<MissingGlyphDetail>,
+    pub missing_glyph_details_truncated: bool,
     pub tagged: bool,
     pub bookmarks: usize,
+    /// Actual level-1 outline anchors used by chapter-split detection.
+    pub h1_bookmarks: Vec<OutlineAnchor>,
+    pub expected_h1: Option<Vec<String>>,
+    /// `None` when no render-plan expectation was supplied.
+    pub h1_bookmark_set_ok: Option<bool>,
     pub min_font_size: f64,
     pub body_font_size: f64,
     pub code_font_size: Option<f64>,
@@ -269,6 +408,17 @@ pub fn audit_pdf_with(
     expected_pages: Option<usize>,
     options: AuditOptions,
 ) -> Result<LayoutAudit> {
+    audit_pdf_with_config(path, expected_pages, AuditConfig::new(options))
+}
+
+/// Audit with explicit style artifact bands and an optional expected H1 set.
+/// This is the additive integration point for build/render orchestration.
+pub fn audit_pdf_with_config(
+    path: &Path,
+    expected_pages: Option<usize>,
+    config: AuditConfig,
+) -> Result<LayoutAudit> {
+    let options = config.options.clone();
     pdfium::init(None)?;
     let path_text = path.to_str().ok_or_else(|| Error::Parse {
         path: path.to_path_buf(),
@@ -286,18 +436,24 @@ pub fn audit_pdf_with(
 
     let pages = document.page_count().max(0) as usize;
     let tagged = document.is_tagged();
-    let bookmarks = document.outline().len();
-    let mut page_reports = Vec::with_capacity(pages);
+    let outline = document.outline();
+    let bookmarks = outline.len();
+    let mut page_evidence = Vec::with_capacity(pages);
     let mut empty_pages = Vec::new();
     let mut overflow_pages = Vec::new();
-    let mut content_box_pages = Vec::new();
+    let mut content_box_pages = BTreeSet::new();
     let mut orphan_heading_pages = Vec::new();
     let mut bookmark_mismatches = Vec::new();
     let mut image_pages = 0usize;
     let mut figure_captions = 0usize;
     let mut figure_caption_pages = Vec::new();
-    let mut image_overflow_pages = Vec::new();
+    let mut image_overflow_pages = BTreeSet::new();
+    let mut footer_collision_pages = BTreeSet::new();
+    let mut table_overflow_pages = BTreeSet::new();
+    let mut layout_violations = ViolationCollector::new(config.layout_violation_limit);
     let mut missing_glyphs = 0usize;
+    let mut missing_glyph_details = Vec::new();
+    let mut missing_glyph_details_truncated = false;
     let mut min_font_size = f64::MAX;
     let mut page_texts: Vec<String> = Vec::with_capacity(pages);
 
@@ -353,131 +509,169 @@ pub fn audit_pdf_with(
         })?;
         let width = f64::from(page.width());
         let height = f64::from(page.height());
+        let view_box = page.view_box().unwrap_or(liteparse_pdfium::RectF {
+            left: 0.0,
+            top: height as f32,
+            right: width as f32,
+            bottom: 0.0,
+        });
+        let tags = content_tags(&page, &view_box, tagged);
         let text = page.text().map_err(|error| Error::Parse {
             path: path.to_path_buf(),
             message: error.to_string(),
         })?;
 
         let page_number = index + 1;
-        let images = page.image_bounds(5.0, 1.0);
-        if !images.is_empty() {
+        let images = audit_images(
+            &page,
+            &view_box,
+            tagged,
+            &tags,
+            config.header_height_pt,
+            config.footer_height_pt,
+        );
+        let body_images = images
+            .iter()
+            .filter(|image| !image.artifact)
+            .cloned()
+            .collect::<Vec<_>>();
+        let tables = audit_table_rects(&page, &view_box, tagged, &tags);
+        if !body_images.is_empty() {
             image_pages += 1;
         }
-        for image in &images {
-            if image.x < -1.0
-                || image.y < -1.0
-                || image.x + image.width > width as f32 + 1.0
-                || image.y + image.height > height as f32 + 1.0
-            {
-                image_overflow_pages.push(page_number);
-                break;
-            }
-        }
-        let mut chars = 0usize;
-        let mut content_overflow = false;
+
+        let mut chars;
         let mut page_text = String::new();
-        let mut heading_lines: Vec<(f64, f64, String)> = Vec::new();
+        let mut heading_lines: Vec<TextLine> = Vec::new();
         let mut body_line_ys: Vec<f64> = Vec::new();
-        let mut current_line: Option<(f64, f64, String, f64, usize)> = None;
+        let mut lines: Vec<TextLine> = Vec::new();
+        let mut current_line: Option<TextLine> = None;
         let mut page_line_lengths: Vec<usize> = Vec::new();
+        let mut glyph_context: Vec<char> = Vec::new();
         let (mut left, mut top, mut right, mut bottom) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for index in 0..text.char_count() {
-            let Some(character) = text.char_at(index) else {
+
+        let mut finish_line = |line: TextLine| {
+            lines.push(line);
+        };
+
+        for char_index in 0..text.char_count() {
+            let Some(character) = text.char_at(char_index) else {
                 continue;
             };
             let code = character.unicode();
+            let rect = character_rect(&character, height);
+            let mcid = character.marked_content_id();
+            let artifact = if tagged {
+                mcid.is_none_or(|id| tags.artifact_mcids.contains(&id))
+            } else {
+                // Untagged lines are classified after their complete text is
+                // known, so a body line entering the footer band is not
+                // mistaken for a running footer merely by its position.
+                false
+            };
             if code == 0 || code == u32::from('\u{FFFD}') {
                 missing_glyphs += 1;
+                glyph_context.push(if code == 0 { '\0' } else { '\u{FFFD}' });
+                if missing_glyph_details.len() < config.missing_glyph_detail_limit {
+                    missing_glyph_details.push(missing_glyph_detail(
+                        page_number,
+                        code,
+                        character.font_name(),
+                        glyph_snippet(&glyph_context, code),
+                        rect,
+                    ));
+                } else {
+                    missing_glyph_details_truncated = true;
+                }
                 continue;
             }
-            if char::from_u32(code).is_some_and(char::is_whitespace) {
-                page_text.push(' ');
+            let Some(value) = char::from_u32(code) else {
+                glyph_context.push('\u{FFFD}');
+                continue;
+            };
+            glyph_context.push(value);
+            if value.is_whitespace() {
                 continue;
             }
-            if let Some(value) = char::from_u32(code) {
-                page_text.push(value);
-            }
-            chars += 1;
             let size = character.font_size();
             if size > 0.0 {
                 min_font_size = min_font_size.min(size);
             }
-            let rect = text
-                .rect(index)
-                .map(|rect| (rect.left, rect.top, rect.right, rect.bottom))
-                .or_else(|| {
-                    character
-                        .char_box()
-                        .map(|bbox| (bbox.left, bbox.top, bbox.right, bbox.bottom))
-                })
-                .or_else(|| {
-                    character.origin().map(|(x, y)| {
-                        let size = character.font_size();
-                        (x, y, x + size * 0.6, y + size)
-                    })
-                });
-            if let Some((x1, y1, x2, y2)) = rect {
-                left = left.min(x1);
-                top = top.min(y1);
-                right = right.max(x2);
-                bottom = bottom.max(y2);
-                // Ignore header/footer bands; check the body against the
-                // paper margins (16.5 mm sides, 16 mm top, 14 mm bottom).
-                let in_body = y1 > options.margin_top_pt && y2 < height - options.margin_bottom_pt;
-                let margin_x = options.margin_x_pt;
-                if in_body && (x1 < margin_x - 4.0 || x2 > width - margin_x + 4.0) {
-                    content_overflow = true;
-                    if std::env::var("FOLISIFT_AUDIT_DEBUG").is_ok() {
-                        eprintln!(
-                            "content box page {page_number}: x {x1:.1}..{x2:.1} y {y1:.1}..{y2:.1} width {width:.1} char {:?}",
-                            char::from_u32(code)
-                        );
+            let Some(rect) = rect else {
+                continue;
+            };
+            left = left.min(rect.left);
+            top = top.min(rect.top);
+            right = right.max(rect.right);
+            bottom = bottom.max(rect.bottom);
+            match &mut current_line {
+                Some(line) if (rect.top - line.bbox.top).abs() <= (line.size * 0.45).max(3.0) => {
+                    if rect.left - line.bbox.right > size * 1.8 {
+                        line.gaps += 1;
                     }
+                    line.bbox.right = line.bbox.right.max(rect.right);
+                    line.bbox.bottom = line.bbox.bottom.max(rect.bottom);
+                    line.text.push(value);
+                    line.size = line.size.max(size);
+                    line.artifact &= artifact;
                 }
-                if let Some(value) = char::from_u32(code) {
-                    match &mut current_line {
-                        Some((line_y, line_size, line_text, last_x2, gaps))
-                            if (y1 - *line_y).abs() <= 3.0 =>
-                        {
-                            if x1 - *last_x2 > size * 1.8 {
-                                *gaps += 1;
-                            }
-                            *last_x2 = last_x2.max(x2);
-                            line_text.push(value);
-                            *line_size = line_size.max(size);
-                        }
-                        _ => {
-                            if let Some((line_y, line_size, line_text, _, gaps)) =
-                                current_line.take()
-                            {
-                                let line_chars = line_text.trim().chars().count();
-                                if (line_size - body_font_size).abs() <= 0.6 && line_chars >= 20 {
-                                    plain_line_lengths.push(line_chars);
-                                    if gaps <= 1 {
-                                        page_line_lengths.push(line_chars);
-                                    }
-                                }
-                                let in_body_band = line_y > options.margin_top_pt
-                                    && line_y < height - options.margin_bottom_pt;
-                                if in_body_band
-                                    && line_size > body_font_size + 1.0
-                                    && line_text.trim().chars().count() > 2
-                                {
-                                    heading_lines.push((
-                                        line_y,
-                                        line_size,
-                                        line_text.trim().to_string(),
-                                    ));
-                                } else if in_body_band {
-                                    body_line_ys.push(line_y);
-                                }
-                            }
-                            current_line = Some((y1, size, value.to_string(), x2, 0));
-                        }
+                _ => {
+                    if let Some(line) = current_line.take() {
+                        finish_line(line);
                     }
+                    current_line = Some(TextLine {
+                        bbox: rect,
+                        size,
+                        text: value.to_string(),
+                        gaps: 0,
+                        artifact,
+                    });
                 }
             }
         }
+        if let Some(line) = current_line.take() {
+            finish_line(line);
+        }
+        for line in &mut lines {
+            if in_header_or_footer_band(
+                line.bbox,
+                height,
+                config.header_height_pt,
+                config.footer_height_pt,
+            ) && is_running_or_footer_pattern(&line.text)
+            {
+                line.artifact = true;
+            }
+        }
+        page_text.clear();
+        chars = 0;
+        for line in &lines {
+            if line.artifact {
+                continue;
+            }
+            if !page_text.is_empty() {
+                page_text.push(' ');
+            }
+            page_text.push_str(&line.text);
+            chars += line
+                .text
+                .chars()
+                .filter(|value| !value.is_whitespace())
+                .count();
+            let line_chars = line.text.trim().chars().count();
+            if (line.size - body_font_size).abs() <= 0.6 && line_chars >= 20 {
+                plain_line_lengths.push(line_chars);
+                if line.gaps <= 1 {
+                    page_line_lengths.push(line_chars);
+                }
+            }
+            if line.size > body_font_size + 1.0 && line_chars > 2 {
+                heading_lines.push(line.clone());
+            } else {
+                body_line_ys.push(line.bbox.top);
+            }
+        }
+
         let captions = count_figure_captions(&page_text);
         if captions > 0 {
             figure_captions += captions;
@@ -485,46 +679,128 @@ pub fn audit_pdf_with(
         }
         page_texts.push(compact(&page_text));
 
-        let touched = left != f64::MAX;
-        let overflow =
-            touched && (left < -1.0 || top < -1.0 || right > width + 1.0 || bottom > height + 1.0);
-        if let Some((line_y, line_size, text, _, gaps)) = current_line.take() {
-            let line_chars = text.trim().chars().count();
-            let line_words = text.split_whitespace().count();
-            if (line_size - body_font_size).abs() <= 0.6 && line_chars >= 20 && line_words >= 3 {
-                plain_line_lengths.push(line_chars);
-                if gaps <= 1 {
-                    page_line_lengths.push(line_chars);
-                }
+        let footer_top = height - config.footer_height_pt;
+        let mut footer_boxes = lines
+            .iter()
+            .filter(|line| line.artifact && line.bbox.bottom > footer_top - FRAME_TOLERANCE_PT)
+            .map(|line| line.bbox)
+            .collect::<Vec<_>>();
+        footer_boxes.extend(
+            images
+                .iter()
+                .filter(|image| {
+                    image.artifact && image.bbox.bottom > footer_top - FRAME_TOLERANCE_PT
+                })
+                .map(|image| image.bbox),
+        );
+
+        let mut overflow = false;
+        for line in &lines {
+            if line.artifact {
+                continue;
             }
-            let in_body_band =
-                line_y > options.margin_top_pt && line_y < height - options.margin_bottom_pt;
-            if in_body_band && line_size > body_font_size + 1.0 && text.trim().chars().count() > 2 {
-                heading_lines.push((line_y, line_size, text.trim().to_string()));
-            } else if in_body_band {
-                body_line_ys.push(line_y);
+            if line.bbox.outside_page(width, height) {
+                overflow = true;
+            }
+            if line.bbox.outside_frame(width, height, &options) {
+                content_box_pages.insert(page_number);
+                layout_violations.push(LayoutViolation {
+                    page: page_number,
+                    kind: LayoutViolationKind::BodyFrame,
+                    bbox: line.bbox.to_layout_rect(),
+                    text: Some(bounded_text(&line.text, 240)),
+                    source: ViolationSource::Text,
+                });
+            }
+            if footer_boxes
+                .iter()
+                .any(|footer| line.bbox.intersects(*footer))
+            {
+                footer_collision_pages.insert(page_number);
+                layout_violations.push(LayoutViolation {
+                    page: page_number,
+                    kind: LayoutViolationKind::FooterCollision,
+                    bbox: line.bbox.to_layout_rect(),
+                    text: Some(bounded_text(&line.text, 240)),
+                    source: ViolationSource::Text,
+                });
             }
         }
-        if has_orphan_heading(&heading_lines, &body_line_ys) {
-            orphan_heading_pages.push(index + 1);
+        for image in &body_images {
+            if image.bbox.outside_page(width, height) {
+                image_overflow_pages.insert(page_number);
+            }
+            if image.bbox.outside_frame(width, height, &options) {
+                content_box_pages.insert(page_number);
+                layout_violations.push(LayoutViolation {
+                    page: page_number,
+                    kind: LayoutViolationKind::ImageOverflow,
+                    bbox: image.bbox.to_layout_rect(),
+                    text: None,
+                    source: ViolationSource::Image,
+                });
+            }
+            if footer_boxes
+                .iter()
+                .any(|footer| image.bbox.intersects(*footer))
+            {
+                footer_collision_pages.insert(page_number);
+                layout_violations.push(LayoutViolation {
+                    page: page_number,
+                    kind: LayoutViolationKind::FooterCollision,
+                    bbox: image.bbox.to_layout_rect(),
+                    text: None,
+                    source: ViolationSource::Image,
+                });
+            }
+        }
+        for table in &tables {
+            if table.outside_frame(width, height, &options) {
+                content_box_pages.insert(page_number);
+                table_overflow_pages.insert(page_number);
+                layout_violations.push(LayoutViolation {
+                    page: page_number,
+                    kind: LayoutViolationKind::TableOverflow,
+                    bbox: table.to_layout_rect(),
+                    text: None,
+                    source: ViolationSource::Table,
+                });
+            }
+            if footer_boxes.iter().any(|footer| table.intersects(*footer)) {
+                footer_collision_pages.insert(page_number);
+                layout_violations.push(LayoutViolation {
+                    page: page_number,
+                    kind: LayoutViolationKind::FooterCollision,
+                    bbox: table.to_layout_rect(),
+                    text: None,
+                    source: ViolationSource::Table,
+                });
+            }
+        }
+
+        if overflow {
+            overflow_pages.push(page_number);
         }
         if chars < 5 {
-            empty_pages.push(index + 1);
+            empty_pages.push(page_number);
         }
-        if overflow {
-            overflow_pages.push(index + 1);
+        let orphan_headings = heading_lines
+            .iter()
+            .filter(|line| line.bbox.top >= options.margin_top_pt)
+            .cloned()
+            .collect::<Vec<_>>();
+        if has_orphan_heading(&orphan_headings, &body_line_ys, height) {
+            orphan_heading_pages.push(page_number);
         }
-        if content_overflow {
-            content_box_pages.push(index + 1);
-        }
+        let visual = !body_images.is_empty() || captions > 0;
         let mut role = classify_page(
             page_number,
             chars,
-            !images.is_empty() || captions > 0,
+            visual,
             &page_text,
             heading_lines
                 .iter()
-                .map(|(_, size, _)| *size)
+                .map(|line| line.size)
                 .fold(0.0, f64::max),
             body_font_size,
         );
@@ -533,25 +809,26 @@ pub fn audit_pdf_with(
         }
         let first_heading_fraction = heading_lines
             .iter()
-            .map(|(y, _, _)| (*y / height).clamp(0.0, 1.0))
+            .map(|line| (line.bbox.top / height).clamp(0.0, 1.0))
             .reduce(f64::min)
             .unwrap_or(0.0);
         let last_heading_fraction = heading_lines
             .iter()
-            .map(|(y, _, _)| (*y / height).clamp(0.0, 1.0))
+            .map(|line| (line.bbox.top / height).clamp(0.0, 1.0))
             .reduce(f64::max)
             .unwrap_or(0.0);
         let title_heading_fraction = heading_lines
             .iter()
-            .max_by(|left, right| left.1.total_cmp(&right.1))
-            .map(|(y, _, _)| (*y / height).clamp(0.0, 1.0))
+            .max_by(|left, right| left.size.total_cmp(&right.size))
+            .map(|line| (line.bbox.top / height).clamp(0.0, 1.0))
             .unwrap_or(0.0);
-        page_reports.push(PageAudit {
+        let touched = !lines.is_empty();
+        let report = PageAudit {
             page: page_number,
             chars,
             empty: chars < 5,
             overflow,
-            visual: !images.is_empty() || captions > 0,
+            visual,
             role,
             first_heading_fraction,
             last_heading_fraction,
@@ -560,7 +837,7 @@ pub fn audit_pdf_with(
             text_top: if touched { top } else { 0.0 },
             text_right: if touched { right } else { 0.0 },
             text_bottom: if touched { bottom } else { 0.0 },
-        });
+        };
         if page_line_lengths
             .iter()
             .any(|count| options.max_line_chars > 0 && *count > options.max_line_chars)
@@ -568,8 +845,20 @@ pub fn audit_pdf_with(
             long_line_pages.push(page_number);
         }
         line_lengths.extend(page_line_lengths);
+        page_evidence.push(PageEvidence {
+            report,
+            heading_lines,
+            body_line_ys,
+            body_images,
+            tables,
+            height,
+        });
     }
 
+    let page_reports = page_evidence
+        .iter()
+        .map(|evidence| evidence.report.clone())
+        .collect::<Vec<_>>();
     let underfilled_pages = detect_underfilled(&page_reports);
     let page_roles = page_reports
         .iter()
@@ -590,7 +879,19 @@ pub fn audit_pdf_with(
         .filter(|entry| entry.role == PageRole::TablePage)
         .map(|entry| entry.page)
         .collect::<Vec<_>>();
-    let chapter_split_pages = detect_chapter_splits(&page_reports);
+    let h1_bookmarks = resolved_outline_anchors(&document, &outline)
+        .into_iter()
+        .filter(|anchor| anchor.level == 1)
+        .collect::<Vec<_>>();
+    let chapter_split_pages = detect_chapter_splits(&page_evidence, &h1_bookmarks);
+    let expected_h1 = config.expected_h1.clone();
+    let h1_bookmark_set_ok = expected_h1
+        .as_ref()
+        .map(|expected| validate_expected_h1(expected, &h1_bookmarks, &mut bookmark_mismatches));
+    let content_box_pages = content_box_pages.into_iter().collect::<Vec<_>>();
+    let image_overflow_pages = image_overflow_pages.into_iter().collect::<Vec<_>>();
+    let footer_collision_pages = footer_collision_pages.into_iter().collect::<Vec<_>>();
+    let table_overflow_pages = table_overflow_pages.into_iter().collect::<Vec<_>>();
     let page_count_ok = expected_pages.is_none_or(|expected| expected == pages);
     let mut sorted_lines = line_lengths;
     sorted_lines.sort_unstable();
@@ -626,8 +927,16 @@ pub fn audit_pdf_with(
     }
     if !content_box_pages.is_empty() {
         issues.push(format!(
-            "text outside the content box: {content_box_pages:?}"
+            "body content outside the content box: {content_box_pages:?}"
         ));
+    }
+    if !footer_collision_pages.is_empty() {
+        issues.push(format!(
+            "body/footer collisions: {footer_collision_pages:?}"
+        ));
+    }
+    if !table_overflow_pages.is_empty() {
+        issues.push(format!("table overflow: {table_overflow_pages:?}"));
     }
     if !orphan_heading_pages.is_empty() {
         issues.push(format!(
@@ -640,7 +949,7 @@ pub fn audit_pdf_with(
         ));
     }
 
-    for entry in document.outline() {
+    for entry in &outline {
         let Some(page_index) = entry.page_index else {
             bookmark_mismatches.push(format!(
                 "bookmark {:?} has no page destination",
@@ -704,6 +1013,7 @@ pub fn audit_pdf_with(
         ));
     }
     let passed = issues.is_empty();
+    let (layout_violations, layout_violations_truncated) = layout_violations.into_parts();
 
     Ok(LayoutAudit {
         pdf: path.display().to_string(),
@@ -725,9 +1035,18 @@ pub fn audit_pdf_with(
         figure_captions,
         figure_caption_pages,
         image_overflow_pages,
+        layout_violations,
+        layout_violations_truncated,
+        footer_collision_pages,
+        table_overflow_pages,
         missing_glyphs,
+        missing_glyph_details,
+        missing_glyph_details_truncated,
         tagged,
         bookmarks,
+        h1_bookmarks,
+        expected_h1,
+        h1_bookmark_set_ok,
         min_font_size: if min_font_size == f64::MAX {
             0.0
         } else {
@@ -771,6 +1090,408 @@ fn percentile(sorted: &[usize], fraction: f64) -> usize {
     }
     let index = ((sorted.len() - 1) as f64 * fraction).round() as usize;
     sorted[index.min(sorted.len() - 1)]
+}
+
+const FRAME_TOLERANCE_PT: f64 = 4.0;
+const STRANDED_H1_FRACTION: f64 = 0.78;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AuditRect {
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+}
+
+impl AuditRect {
+    fn from_edges(left: f64, top: f64, right: f64, bottom: f64) -> Option<Self> {
+        if ![left, top, right, bottom].into_iter().all(f64::is_finite) {
+            return None;
+        }
+        Some(Self {
+            left: left.min(right),
+            top: top.min(bottom),
+            right: left.max(right),
+            bottom: top.max(bottom),
+        })
+    }
+
+    fn to_layout_rect(self) -> crate::layout::Rect {
+        crate::layout::Rect {
+            x: self.left as f32,
+            y: self.top as f32,
+            width: (self.right - self.left) as f32,
+            height: (self.bottom - self.top) as f32,
+        }
+    }
+
+    fn intersects(self, other: Self) -> bool {
+        self.left < other.right
+            && self.right > other.left
+            && self.top < other.bottom
+            && self.bottom > other.top
+    }
+
+    fn outside_page(self, width: f64, height: f64) -> bool {
+        self.left < -1.0
+            || self.top < -1.0
+            || self.right > width + 1.0
+            || self.bottom > height + 1.0
+    }
+
+    fn outside_frame(self, width: f64, height: f64, options: &AuditOptions) -> bool {
+        self.left < options.margin_x_pt - FRAME_TOLERANCE_PT
+            || self.top < options.margin_top_pt - FRAME_TOLERANCE_PT
+            || self.right > width - options.margin_x_pt + FRAME_TOLERANCE_PT
+            || self.bottom > height - options.margin_bottom_pt + FRAME_TOLERANCE_PT
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TextLine {
+    bbox: AuditRect,
+    size: f64,
+    text: String,
+    gaps: usize,
+    artifact: bool,
+}
+
+#[derive(Debug, Clone)]
+struct AuditImage {
+    bbox: AuditRect,
+    artifact: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PageEvidence {
+    report: PageAudit,
+    heading_lines: Vec<TextLine>,
+    body_line_ys: Vec<f64>,
+    body_images: Vec<AuditImage>,
+    tables: Vec<AuditRect>,
+    height: f64,
+}
+
+#[derive(Debug, Default)]
+struct ContentTags {
+    artifact_mcids: BTreeSet<i32>,
+    table_mcids: BTreeSet<i32>,
+}
+
+struct ViolationCollector {
+    items: Vec<LayoutViolation>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl ViolationCollector {
+    fn new(limit: usize) -> Self {
+        Self {
+            items: Vec::new(),
+            limit,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, violation: LayoutViolation) {
+        if self.items.len() < self.limit {
+            self.items.push(violation);
+        } else {
+            self.truncated = true;
+        }
+    }
+
+    fn into_parts(self) -> (Vec<LayoutViolation>, bool) {
+        (self.items, self.truncated)
+    }
+}
+
+fn character_rect(character: &liteparse_pdfium::TextChar<'_>, height: f64) -> Option<AuditRect> {
+    character
+        .char_box()
+        .and_then(|bbox| {
+            AuditRect::from_edges(
+                bbox.left,
+                height - bbox.top,
+                bbox.right,
+                height - bbox.bottom,
+            )
+        })
+        .or_else(|| {
+            character.origin().and_then(|(x, y)| {
+                let size = character.font_size();
+                AuditRect::from_edges(x, height - y - size, x + size * 0.6, height - y)
+            })
+        })
+}
+
+fn content_tags(
+    page: &liteparse_pdfium::Page<'_, '_>,
+    view_box: &liteparse_pdfium::RectF,
+    tagged: bool,
+) -> ContentTags {
+    let mut tags = ContentTags::default();
+    if !tagged {
+        return tags;
+    }
+    for node in page.struct_tree(view_box) {
+        let role = node.role.to_ascii_lowercase();
+        let target = if matches!(role.as_str(), "artifact" | "header" | "footer") {
+            Some(&mut tags.artifact_mcids)
+        } else if role == "table" {
+            Some(&mut tags.table_mcids)
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            target.extend(node.mcids);
+        }
+    }
+    tags
+}
+
+fn audit_images(
+    page: &liteparse_pdfium::Page<'_, '_>,
+    view_box: &liteparse_pdfium::RectF,
+    tagged: bool,
+    tags: &ContentTags,
+    header_height: f64,
+    footer_height: f64,
+) -> Vec<AuditImage> {
+    let width = f64::from(page.width());
+    let height = f64::from(page.height());
+    let mut images = Vec::new();
+    for index in 0..page.object_count() {
+        let Some(object) = page.object(index) else {
+            continue;
+        };
+        if object.kind() != liteparse_pdfium::PageObjectKind::Image {
+            continue;
+        }
+        let Some(bounds) = object.bounds() else {
+            continue;
+        };
+        let image_width = f64::from(bounds.right - bounds.left);
+        let image_height = f64::from(bounds.top - bounds.bottom);
+        if image_width < 5.0 || image_height < 5.0 || (image_width > width && image_height > height)
+        {
+            continue;
+        }
+        let viewport = page.bounds_to_viewport(view_box, &bounds);
+        let Some(bbox) = AuditRect::from_edges(
+            f64::from(viewport.left),
+            f64::from(viewport.top),
+            f64::from(viewport.right),
+            f64::from(viewport.bottom),
+        ) else {
+            continue;
+        };
+        let mcid = object.image_metadata().and_then(|metadata| {
+            (metadata.marked_content_id >= 0).then_some(metadata.marked_content_id)
+        });
+        let artifact = if tagged {
+            mcid.is_none_or(|id| tags.artifact_mcids.contains(&id))
+        } else {
+            // Untagged image artifacts can only be identified by complete band
+            // containment; an image entering the band remains body content.
+            let header_bottom = header_height + FRAME_TOLERANCE_PT;
+            let footer_top = height - footer_height - FRAME_TOLERANCE_PT;
+            bbox.bottom <= header_bottom || bbox.top >= footer_top
+        };
+        images.push(AuditImage { bbox, artifact });
+    }
+    images
+}
+
+fn audit_table_rects(
+    page: &liteparse_pdfium::Page<'_, '_>,
+    view_box: &liteparse_pdfium::RectF,
+    tagged: bool,
+    tags: &ContentTags,
+) -> Vec<AuditRect> {
+    if tagged {
+        return page
+            .struct_tree(view_box)
+            .into_iter()
+            .filter(|node| {
+                node.role.eq_ignore_ascii_case("Table")
+                    && node.mcids.iter().any(|id| tags.table_mcids.contains(id))
+            })
+            .filter_map(|node| node.bbox)
+            .filter_map(|rect| {
+                AuditRect::from_edges(
+                    f64::from(rect.left),
+                    f64::from(rect.top),
+                    f64::from(rect.right),
+                    f64::from(rect.bottom),
+                )
+            })
+            .collect();
+    }
+
+    // Conservative untagged fallback: two long horizontal and two long
+    // vertical rules are sufficient table evidence to retain a table bbox.
+    let paths = page.path_objects(view_box);
+    let horizontal = paths
+        .iter()
+        .filter(|path| {
+            path.bbox.right - path.bbox.left >= 80.0 && path.bbox.top - path.bbox.bottom <= 4.0
+        })
+        .count();
+    let vertical = paths
+        .iter()
+        .filter(|path| {
+            path.bbox.top - path.bbox.bottom >= 30.0 && path.bbox.right - path.bbox.left <= 4.0
+        })
+        .count();
+    if horizontal < 2 || vertical < 2 {
+        return Vec::new();
+    }
+    let mut left = f64::MAX;
+    let mut top = f64::MAX;
+    let mut right = f64::MIN;
+    let mut bottom = f64::MIN;
+    for path in paths {
+        left = left.min(f64::from(path.bbox.left));
+        top = top.min(f64::from(path.bbox.top));
+        right = right.max(f64::from(path.bbox.right));
+        bottom = bottom.max(f64::from(path.bbox.bottom));
+    }
+    AuditRect::from_edges(left, top, right, bottom)
+        .into_iter()
+        .collect()
+}
+
+fn in_header_or_footer_band(
+    rect: AuditRect,
+    height: f64,
+    header_height: f64,
+    footer_height: f64,
+) -> bool {
+    let center = (rect.top + rect.bottom) / 2.0;
+    center <= header_height + FRAME_TOLERANCE_PT
+        || center >= height - footer_height - FRAME_TOLERANCE_PT
+}
+
+fn is_running_or_footer_pattern(text: &str) -> bool {
+    let value = compact(text);
+    if value.is_empty() {
+        return false;
+    }
+    value.contains("folisift")
+        || value.contains("github.com/aylmz0/folisift")
+        || value.contains("okumanotu")
+        || (value.contains('·') && value.chars().count() <= 160)
+        || value.starts_with("sayfa")
+        || value.starts_with("page")
+        || (value.chars().any(|character| character.is_ascii_digit())
+            && value.chars().all(|character| {
+                character.is_ascii_digit() || matches!(character, '/' | '-' | '–' | '.')
+            }))
+}
+
+fn bounded_text(text: &str, limit: usize) -> String {
+    let mut shown = text.chars().take(limit).collect::<String>();
+    if text.chars().count() > limit {
+        shown.push('…');
+    }
+    shown
+}
+
+fn missing_glyph_detail(
+    page: usize,
+    codepoint: u32,
+    font: Option<String>,
+    snippet: String,
+    bbox: Option<AuditRect>,
+) -> MissingGlyphDetail {
+    MissingGlyphDetail {
+        page,
+        codepoint,
+        font,
+        snippet,
+        bbox: bbox.map(AuditRect::to_layout_rect),
+        reason: bbox
+            .is_none()
+            .then(|| "PDFium did not expose a glyph bounding box".to_string()),
+    }
+}
+
+fn glyph_snippet(context: &[char], codepoint: u32) -> String {
+    let start = context.len().saturating_sub(81);
+    let mut snippet = String::new();
+    if start > 0 {
+        snippet.push('…');
+    }
+    for &character in &context[start..] {
+        match character {
+            '\0' => snippet.push_str("[U+0000]"),
+            '\u{FFFD}' => snippet.push_str("[U+FFFD]"),
+            character if character.is_control() => {
+                snippet.push_str(&format!("[U+{:04X}]", character as u32));
+            }
+            character => snippet.push(character),
+        }
+    }
+    if snippet.is_empty() {
+        snippet.push_str(&format!("U+{codepoint:04X}"));
+    }
+    bounded_text(&snippet, 160)
+}
+
+fn resolved_outline_anchors(
+    document: &liteparse_pdfium::Document<'_>,
+    outline: &[liteparse_pdfium::OutlineEntry],
+) -> Vec<OutlineAnchor> {
+    outline
+        .iter()
+        .filter_map(|entry| {
+            let page_index = usize::try_from(entry.page_index?).ok()?;
+            let page = document.page(page_index as i32).ok()?;
+            let y = entry.y.and_then(|y| {
+                page.view_box().map(|view_box| {
+                    let (_, y) = page.page_to_viewport(&view_box, 0.0, y);
+                    f64::from(y)
+                })
+            });
+            Some(OutlineAnchor {
+                level: entry.level,
+                title: entry.title.clone(),
+                page: page_index + 1,
+                y,
+            })
+        })
+        .collect()
+}
+
+fn validate_expected_h1(
+    expected: &[String],
+    actual: &[OutlineAnchor],
+    mismatches: &mut Vec<String>,
+) -> bool {
+    let expected = expected
+        .iter()
+        .map(|title| (compact(title), title.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let actual = actual
+        .iter()
+        .map(|anchor| (compact(&anchor.title), anchor.title.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let expected_keys = expected.keys().collect::<BTreeSet<_>>();
+    let actual_keys = actual.keys().collect::<BTreeSet<_>>();
+    for title in expected_keys.difference(&actual_keys) {
+        mismatches.push(format!(
+            "missing expected H1 bookmark {:?}",
+            expected.get(*title).expect("expected title")
+        ));
+    }
+    for title in actual_keys.difference(&expected_keys) {
+        mismatches.push(format!(
+            "unexpected H1 bookmark {:?}",
+            actual.get(*title).expect("actual title")
+        ));
+    }
+    expected_keys == actual_keys
 }
 
 static FIGURE_CAPTION_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -823,26 +1544,52 @@ fn classify_page(
     PageRole::Body
 }
 
-fn detect_chapter_splits(pages: &[PageAudit]) -> Vec<usize> {
-    pages
-        .windows(2)
-        .filter_map(|pair| {
-            if pair[0].role == PageRole::ChapterOpener
-                && !pair[0].visual
-                && pair[0].chars < 600
-                && pair[0].title_heading_fraction > 0.78
-            {
-                Some(pair[0].page)
-            } else if pair[0].role == PageRole::ChapterOpener
-                && pair[0].chars < 600
-                && pair[1].role == PageRole::ChapterOpener
-            {
-                Some(pair[1].page)
-            } else {
-                None
-            }
-        })
-        .collect()
+fn detect_chapter_splits(pages: &[PageEvidence], anchors: &[OutlineAnchor]) -> Vec<usize> {
+    let mut splits = BTreeSet::new();
+    for anchor in anchors.iter().filter(|anchor| anchor.level == 1) {
+        let Some(page) = pages.get(anchor.page.saturating_sub(1)) else {
+            continue;
+        };
+        let Some(anchor_y) = anchor.y else {
+            continue;
+        };
+        let title = compact(&anchor.title);
+        let Some(heading) = page.heading_lines.iter().find(|line| {
+            compact(&line.text) == title
+                && (line.bbox.top - anchor_y).abs() <= (line.size * 2.0).max(24.0)
+        }) else {
+            continue;
+        };
+        if heading.bbox.top / page.height <= STRANDED_H1_FRACTION {
+            continue;
+        }
+        let body_below = page
+            .body_line_ys
+            .iter()
+            .any(|y| *y > heading.bbox.bottom + 2.0)
+            || page
+                .body_images
+                .iter()
+                .any(|image| image.bbox.bottom > heading.bbox.bottom + 2.0)
+            || page
+                .tables
+                .iter()
+                .any(|table| table.bottom > heading.bbox.bottom + 2.0);
+        if std::env::var("FOLISIFT_AUDIT_DEBUG").is_ok() {
+            eprintln!(
+                "chapter anchor page {} title {:?}: heading {:.1}..{:.1}, body_below={body_below}, body_ys={:?}",
+                page.report.page,
+                anchor.title,
+                heading.bbox.top,
+                heading.bbox.bottom,
+                page.body_line_ys
+            );
+        }
+        if !body_below {
+            splits.insert(page.report.page);
+        }
+    }
+    splits.into_iter().collect()
 }
 
 fn detect_underfilled(pages: &[PageAudit]) -> Vec<UnderfilledPage> {
@@ -859,7 +1606,10 @@ fn detect_underfilled(pages: &[PageAudit]) -> Vec<UnderfilledPage> {
     pages
         .iter()
         .filter(|page| {
-            !page.role.is_intentional() && page.chars >= 5 && (page.chars as f64) < threshold
+            !page.visual
+                && !page.role.is_intentional()
+                && page.chars >= 5
+                && (page.chars as f64) < threshold
         })
         .map(|page| UnderfilledPage {
             page: page.page,
@@ -890,13 +1640,13 @@ fn compact(text: &str) -> String {
         .collect()
 }
 
-fn has_orphan_heading(heading_lines: &[(f64, f64, String)], body_line_ys: &[f64]) -> bool {
-    heading_lines.iter().any(|(y, _, text)| {
-        *y < 95.0
-            && text.trim().chars().count() > 2
+fn has_orphan_heading(heading_lines: &[TextLine], body_line_ys: &[f64], height: f64) -> bool {
+    heading_lines.iter().any(|line| {
+        line.bbox.top / height > STRANDED_H1_FRACTION
+            && line.text.trim().chars().count() > 2
             && !body_line_ys
                 .iter()
-                .any(|body_y| *body_y < *y - 15.0 && *body_y > 45.0)
+                .any(|body_y| *body_y > line.bbox.bottom + 2.0)
     })
 }
 
@@ -910,7 +1660,9 @@ mod tests {
             "layout": {
                 "margin_top_mm": 18,
                 "margin_bottom_mm": 16,
-                "margin_side_mm": 32
+                "margin_side_mm": 32,
+                "header_height_mm": 12,
+                "footer_height_mm": 10
             },
             "audit": {"min_font_pt": 7.0}
         });
@@ -919,20 +1671,38 @@ mod tests {
         assert!((options.margin_top_pt - 51.0).abs() < 0.2);
         assert!((options.margin_bottom_pt - 45.4).abs() < 0.2);
         assert!((options.min_font_pt - 7.0).abs() < 0.01);
+        let config = AuditConfig::from_tokens(&tokens);
+        assert!((config.header_height_pt - 34.0).abs() < 0.2);
+        assert!((config.footer_height_pt - 28.3).abs() < 0.2);
+    }
+
+    fn text_line(top: f64, size: f64, text: &str) -> TextLine {
+        TextLine {
+            bbox: AuditRect {
+                left: 60.0,
+                top,
+                right: 400.0,
+                bottom: top + size,
+            },
+            size,
+            text: text.to_string(),
+            gaps: 0,
+            artifact: false,
+        }
     }
 
     #[test]
     fn detects_a_heading_with_no_body_below_it() {
-        let headings = vec![(80.0, 14.0, "D.1 Derleme".to_string())];
-        assert!(has_orphan_heading(&headings, &[]));
-        assert!(has_orphan_heading(&headings, &[90.0]));
-        assert!(!has_orphan_heading(&headings, &[50.0]));
+        let headings = vec![text_line(760.0, 14.0, "D.1 Derleme")];
+        assert!(has_orphan_heading(&headings, &[], 842.0));
+        assert!(!has_orphan_heading(&headings, &[800.0], 842.0));
+        assert!(has_orphan_heading(&headings, &[400.0], 842.0));
     }
 
     #[test]
     fn ignores_a_large_line_near_the_top() {
-        let headings = vec![(700.0, 14.0, "D.1 Derleme".to_string())];
-        assert!(!has_orphan_heading(&headings, &[]));
+        let headings = vec![text_line(100.0, 14.0, "D.1 Derleme")];
+        assert!(!has_orphan_heading(&headings, &[], 842.0));
     }
 
     #[test]
@@ -950,43 +1720,145 @@ mod tests {
     }
 
     #[test]
-    fn detects_a_chapter_opener_that_splits_at_the_page_bottom() {
-        let page = |page: usize, role: PageRole, last: f64| PageAudit {
-            page,
-            chars: 500,
-            empty: false,
-            overflow: false,
-            visual: false,
-            role,
-            first_heading_fraction: 0.1,
-            last_heading_fraction: last,
-            title_heading_fraction: last,
-            text_left: 0.0,
-            text_top: 0.0,
-            text_right: 0.0,
-            text_bottom: 0.0,
+    fn missing_glyph_without_bbox_has_an_explicit_reason() {
+        let detail = missing_glyph_detail(
+            3,
+            0,
+            Some("FixtureFont".to_string()),
+            "before [U+0000] after".to_string(),
+            None,
+        );
+        assert_eq!(detail.page, 3);
+        assert_eq!(detail.codepoint, 0);
+        assert!(detail.bbox.is_none());
+        assert!(
+            detail
+                .reason
+                .as_deref()
+                .is_some_and(|reason| !reason.is_empty())
+        );
+    }
+
+    #[test]
+    fn expected_h1_validation_detects_partial_bookmark_loss() {
+        let actual = vec![OutlineAnchor {
+            level: 1,
+            title: "Alpha".to_string(),
+            page: 1,
+            y: Some(100.0),
+        }];
+        let mut mismatches = Vec::new();
+        assert!(!validate_expected_h1(
+            &["Alpha".to_string(), "Beta".to_string()],
+            &actual,
+            &mut mismatches,
+        ));
+        assert!(mismatches.iter().any(|value| value.contains("Beta")));
+        mismatches.clear();
+        assert!(validate_expected_h1(
+            &["Alpha".to_string()],
+            &actual,
+            &mut mismatches
+        ));
+        assert!(mismatches.is_empty());
+    }
+
+    #[test]
+    fn layout_violation_details_are_bounded() {
+        let mut collector = ViolationCollector::new(1);
+        for page in 1..=2 {
+            collector.push(LayoutViolation {
+                page,
+                kind: LayoutViolationKind::BodyFrame,
+                bbox: crate::layout::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 10.0,
+                    height: 10.0,
+                },
+                text: None,
+                source: ViolationSource::Text,
+            });
+        }
+        let (items, truncated) = collector.into_parts();
+        assert_eq!(items.len(), 1);
+        assert!(truncated);
+    }
+
+    #[test]
+    fn detects_only_a_real_stranded_h1_anchor() {
+        let page = |page: usize, heading_top: f64, body_below: bool, visual: bool| PageEvidence {
+            heading_lines: if heading_top > 0.0 {
+                vec![text_line(heading_top, 20.0, "Bölüm 1")]
+            } else {
+                Vec::new()
+            },
+            body_line_ys: if body_below {
+                vec![heading_top + 40.0]
+            } else {
+                Vec::new()
+            },
+            body_images: if visual {
+                vec![AuditImage {
+                    bbox: AuditRect {
+                        left: 60.0,
+                        top: heading_top + 30.0,
+                        right: 500.0,
+                        bottom: heading_top + 100.0,
+                    },
+                    artifact: false,
+                }]
+            } else {
+                Vec::new()
+            },
+            tables: Vec::new(),
+            height: 842.0,
+            report: PageAudit {
+                page,
+                chars: 500,
+                empty: false,
+                overflow: false,
+                visual,
+                role: PageRole::ChapterOpener,
+                first_heading_fraction: 0.1,
+                last_heading_fraction: heading_top / 842.0,
+                title_heading_fraction: heading_top / 842.0,
+                text_left: 0.0,
+                text_top: 0.0,
+                text_right: 0.0,
+                text_bottom: 0.0,
+            },
         };
-        let pages = vec![
-            page(1, PageRole::ChapterOpener, 0.9),
-            page(2, PageRole::Body, 0.2),
-        ];
-        assert_eq!(detect_chapter_splits(&pages), vec![1]);
-        let pages = vec![
-            page(1, PageRole::ChapterOpener, 0.5),
-            page(2, PageRole::Body, 0.2),
-        ];
-        assert!(detect_chapter_splits(&pages).is_empty());
-        let pages = vec![
-            PageAudit {
-                chars: 1200,
-                ..page(1, PageRole::ChapterOpener, 0.4)
-            },
-            PageAudit {
-                chars: 1200,
-                ..page(2, PageRole::ChapterOpener, 0.4)
-            },
-        ];
-        assert!(detect_chapter_splits(&pages).is_empty());
+        let anchor = |y: Option<f64>| OutlineAnchor {
+            level: 1,
+            title: "Bölüm 1".to_string(),
+            page: 1,
+            y,
+        };
+        assert_eq!(
+            detect_chapter_splits(&[page(1, 760.0, false, false)], &[anchor(Some(760.0))]),
+            vec![1]
+        );
+        assert!(
+            detect_chapter_splits(&[page(1, 400.0, false, false)], &[anchor(Some(400.0))])
+                .is_empty()
+        );
+        assert!(
+            detect_chapter_splits(&[page(1, 760.0, true, false)], &[anchor(Some(760.0))])
+                .is_empty()
+        );
+        assert!(
+            detect_chapter_splits(&[page(1, 760.0, false, true)], &[anchor(Some(760.0))])
+                .is_empty()
+        );
+        assert!(detect_chapter_splits(&[page(1, 760.0, false, false)], &[anchor(None)]).is_empty());
+        assert!(
+            detect_chapter_splits(
+                &[page(1, 0.0, false, false), page(2, 0.0, false, false)],
+                &[]
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1126,6 +1998,32 @@ mod tests {
             page(5, 2900, false),
             page(6, 200, true),
             page(7, 2800, false),
+        ];
+        assert!(detect_underfilled(&pages).is_empty());
+    }
+
+    #[test]
+    fn visual_body_pages_are_excluded_independently_of_role() {
+        let page = |page: usize, chars: usize, visual: bool| PageAudit {
+            page,
+            chars,
+            empty: false,
+            overflow: false,
+            visual,
+            role: PageRole::Body,
+            first_heading_fraction: 0.0,
+            last_heading_fraction: 0.0,
+            title_heading_fraction: 0.0,
+            text_left: 0.0,
+            text_top: 0.0,
+            text_right: 0.0,
+            text_bottom: 0.0,
+        };
+        let pages = vec![
+            page(1, 1800, false),
+            page(2, 1800, false),
+            page(3, 300, true),
+            page(4, 1800, false),
         ];
         assert!(detect_underfilled(&pages).is_empty());
     }

@@ -33,8 +33,10 @@ pub mod visual_score;
 pub mod visual_workflow;
 
 pub use audit::{
-    AuditOptions, ImageBox, LayoutAudit, OutlinePage, PageAudit, audit_pdf, audit_pdf_with,
-    image_boxes, outline_pages,
+    AuditConfig, AuditOptions, ImageBox, LAYOUT_VIOLATION_LIMIT, LayoutAudit, LayoutViolation,
+    LayoutViolationKind, MISSING_GLYPH_DETAIL_LIMIT, MissingGlyphDetail, OutlineAnchor,
+    OutlinePage, PageAudit, ViolationSource, audit_pdf, audit_pdf_with, audit_pdf_with_config,
+    image_boxes, outline_anchors, outline_pages,
 };
 pub use brief::{
     BRIEF_CACHE_VERSION, BriefSection, SectionBrief, SectionRead, SourceSection, chapter_brief,
