@@ -663,6 +663,45 @@ pub fn validate_target_pages(range: &str) -> Result<()> {
     Ok(())
 }
 
+/// Atomically replace a JSON config file with a unique temp file and fsync.
+pub fn write_config_atomic(path: &Path, value: &serde_json::Value) -> Result<()> {
+    use std::io::Write;
+    let io = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(io)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|source| Error::Config {
+            path: path.to_path_buf(),
+            message: format!("system clock before Unix epoch: {source}"),
+        })?
+        .as_nanos();
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("config.json");
+    let temporary = parent.join(format!(".{name}.{}.{stamp}.tmp", std::process::id()));
+    let text = serde_json::to_string_pretty(value).map_err(|source| Error::Json {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    {
+        let mut file = std::fs::File::create(&temporary).map_err(io)?;
+        file.write_all(text.as_bytes()).map_err(io)?;
+        file.write_all(b"\n").map_err(io)?;
+        file.sync_all().map_err(io)?;
+    }
+    std::fs::rename(&temporary, path).map_err(io)?;
+    std::fs::File::open(parent)
+        .map_err(io)?
+        .sync_all()
+        .map_err(io)?;
+    Ok(())
+}
+
 fn prose_words(markdown: &str) -> usize {
     markdown
         .lines()

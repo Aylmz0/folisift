@@ -1505,6 +1505,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -1518,6 +1519,7 @@ dependencies = [
  "image",
  "liteparse",
  "liteparse-pdfium",
+ "liteparse-pdfium-sys",
  "regex",
  "serde",
  "serde_json",

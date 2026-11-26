@@ -16,7 +16,7 @@ use folisift_parse::{
     search_source as search_source_text, skeleton_markdown, visual_assets_report, write_layouts,
 };
 use folisift_render::diagram::{self, DiagramSpec, DiagramTheme};
-use folisift_render::{RenderOptions, content_hash, render as render_guide, styles};
+use folisift_render::{RenderOptions, render as render_guide, styles};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -128,12 +128,28 @@ pub struct LinksParams {
 pub struct SourceInsightsParams {
     /// Source PDF: sources/PD0.pdf, PD0.pdf or PD0.
     pub source: String,
-    /// Enable OCR; default false.
+    /// Optional guide for OCR sidecar instructions.
+    pub guide: Option<String>,
+    /// Enable OCR; the MCP server never runs OCR or downloads data.
     pub ocr: Option<bool>,
     /// Page range such as 1-5,10.
     pub pages: Option<String>,
     /// Continue after page-level PDFium errors.
     pub continue_on_page_error: Option<bool>,
+    #[serde(flatten)]
+    pub response: OutputOptions,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct VisualReadParams {
+    /// Guide slug that owns the OCR sidecar.
+    pub guide: String,
+    /// Source id: PD0, PD0.pdf or sources/PD0.pdf.
+    pub source: String,
+    /// Page range for the CLI command when no sidecar exists.
+    pub pages: Option<String>,
+    /// Approximate output token budget.
+    pub max_tokens: Option<usize>,
     #[serde(flatten)]
     pub response: OutputOptions,
 }
@@ -1484,55 +1500,23 @@ impl FolisiftServer {
                 let guide_slug = params.guide.as_deref().ok_or("restyle requires guide")?;
                 let guide =
                     Guide::load(&self.workspace, guide_slug).map_err(|error| error.to_string())?;
-                let style_id = params
-                    .style
-                    .clone()
-                    .unwrap_or_else(|| guide.style().aesthetic.clone());
-                let before =
-                    std::fs::read_to_string(&guide.content).map_err(|error| error.to_string())?;
-                let loaded = styles::load_with(
-                    self.workspace.root(),
-                    &style_id,
+                let plan = folisift_build::restyle::restyle_guide(
+                    &self.workspace,
+                    &guide,
+                    params.style.as_deref(),
                     params.palette.as_deref(),
                     params.fonts.as_deref(),
                 )
                 .map_err(|error| error.to_string())?;
-                let mut profile = guide.style();
-                profile.aesthetic = style_id.clone();
-                profile.palette = loaded.palette.id.clone();
-                profile.fonts = loaded.fonts.id.clone();
-                styles::validate_profile(&loaded.pack, &profile)
-                    .map_err(|error| error.to_string())?;
-                let config_path = guide.dir.join("config.json");
-                let mut config: Value = serde_json::from_str(
-                    &std::fs::read_to_string(&config_path).map_err(|error| error.to_string())?,
-                )
-                .map_err(|error| error.to_string())?;
-                config["style"] =
-                    serde_json::to_value(&profile).map_err(|error| error.to_string())?;
-                config["theme"] = Value::String(style_id.clone());
-                config["style_source"] = Value::String("explicit".to_string());
-                config["style_rationale"] = Value::String(format!(
-                    "Restyle chose {}; palette {} and fonts {} were validated against the pack.",
-                    loaded.pack.name, loaded.palette.id, loaded.fonts.id
-                ));
-                std::fs::write(
-                    &config_path,
-                    serde_json::to_string_pretty(&config).map_err(|error| error.to_string())?
-                        + "
-",
-                )
-                .map_err(|error| error.to_string())?;
-                let after =
-                    std::fs::read_to_string(&guide.content).map_err(|error| error.to_string())?;
                 Ok(Json(json!({
-                    "guide": guide.slug,
-                    "style": style_id,
-                    "palette": loaded.palette.id,
-                    "fonts": loaded.fonts.id,
-                    "content_unchanged": before == after,
-                    "content_hash_before": content_hash(&before),
-                    "content_hash_after": content_hash(&after),
+                    "guide": plan.guide,
+                    "changed": plan.changed,
+                    "theme_digest_before": plan.theme_digest_before,
+                    "theme_digest_after": plan.theme_digest_after,
+                    "stale_diagram_ids": plan.stale_diagram_ids,
+                    "next": plan.rebuild_command,
+                    "content_unchanged": plan.content_unchanged,
+                    "d2_executed": false,
                 })))
             }
             "recommend" => {
@@ -2481,15 +2465,84 @@ impl FolisiftServer {
             .workspace
             .resolve_source(&params.source)
             .map_err(|error| error.to_string())?;
+        if params.ocr.unwrap_or(false) {
+            let source = params.source.clone();
+            let pages = params.pages.clone().unwrap_or_else(|| "1-3".to_string());
+            let command = match &params.guide {
+                Some(guide) => format!(
+                    "folisift visual read --guide {guide} --source {source} --pages {pages} --ocr --ocr-language tur --dpi 300"
+                ),
+                None => format!(
+                    "folisift visual read --guide <guide> --source {source} --pages {pages} --ocr --ocr-language tur --dpi 300"
+                ),
+            };
+            return Ok(Json(shape_response(
+                json!({
+                    "available": false,
+                    "code": "OCR_UNAVAILABLE",
+                    "message": "MCP never runs OCR, downloads traineddata or spawns Tesseract",
+                    "next": command,
+                }),
+                &params.response,
+            )));
+        }
         let value = folisift_parse::extract_insights(
             &source,
-            params.ocr.unwrap_or(false),
+            false,
             params.pages.as_deref(),
             params.continue_on_page_error.unwrap_or(false),
         )
         .await
         .map_err(|error| error.to_string())?;
         Ok(Json(shape_response(value, &params.response)))
+    }
+
+    #[tool(
+        description = "Read a bounded local OCR sidecar; never runs OCR or network",
+        annotations(title = "Visual read", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn visual_read(
+        &self,
+        Parameters(params): Parameters<VisualReadParams>,
+    ) -> Result<Json<Value>, String> {
+        let guide =
+            Guide::load(&self.workspace, &params.guide).map_err(|error| error.to_string())?;
+        let source = self
+            .workspace
+            .resolve_source(&params.source)
+            .map_err(|error| error.to_string())?;
+        let digest = blake3::hash(&std::fs::read(&source).map_err(|error| error.to_string())?)
+            .to_hex()
+            .to_string();
+        let source_id = source
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("source");
+        let path = folisift_parse::sidecar_path(&guide.dir, source_id, &digest);
+        let max_pages = params.max_tokens.unwrap_or(8_000).clamp(1, 20);
+        match folisift_parse::read_sidecar(&path, max_pages) {
+            Ok(sidecar) => Ok(Json(shape_response(
+                json!({
+                    "available": true,
+                    "sidecar": path.display().to_string(),
+                    "sidecar_data": sidecar,
+                }),
+                &params.response,
+            ))),
+            Err(_) => Ok(Json(shape_response(
+                json!({
+                    "available": false,
+                    "code": "OCR_SIDECAR_UNAVAILABLE",
+                    "next": format!(
+                        "folisift visual read --guide {} --source {} --pages {} --ocr --ocr-language tur --dpi 300",
+                        guide.slug,
+                        params.source,
+                        params.pages.clone().unwrap_or_else(|| "1-3".to_string()),
+                    ),
+                }),
+                &params.response,
+            ))),
+        }
     }
 
     #[tool(
@@ -2861,6 +2914,35 @@ impl FolisiftServer {
             source.low_text_pages.len() as f64 / source.pages as f64
         };
         let needs_ocr = source.pages > 0 && low_ratio > 0.25;
+        let ocr_summary = guide
+            .sources
+            .iter()
+            .find(|path| {
+                path.file_stem()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(&source_id))
+            })
+            .and_then(|path| {
+                let bytes = std::fs::read(path).ok()?;
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                let sidecar = folisift_parse::sidecar_path(&guide.dir, &source_id, &digest);
+                folisift_parse::read_sidecar(&sidecar, 20).ok()
+            })
+            .map(|sidecar| {
+                json!({
+                    "available": true,
+                    "pages_ocr": sidecar["pages_ocr"],
+                    "pages_failed": sidecar["pages_failed"],
+                    "language": sidecar["language"],
+                })
+            })
+            .unwrap_or_else(|| {
+                json!({
+                    "available": false,
+                    "pages_ocr": 0,
+                    "next": "folisift visual read --ocr (CLI only)",
+                })
+            });
         let response = OutputOptions {
             // source_brief owns its pagination; the generic summary pass would
             // replace the headings array with four rows while leaving the
@@ -2892,10 +2974,11 @@ impl FolisiftServer {
                 "truncated": headings_total > max || sections_total > 20,
                 "next": (headings_total > max).then_some(max),
                 "ocr": {
-                    "policy": "off; auto is explicit opt-in",
+                    "policy": "off; sidecar-only in MCP; auto is explicit CLI opt-in",
                     "needed": needs_ocr,
-                    "pages_ocr": 0,
-                    "manual_review": needs_ocr,
+                    "pages_ocr": ocr_summary["pages_ocr"],
+                    "available": ocr_summary["available"],
+                    "manual_review": needs_ocr || ocr_summary["available"].as_bool() == Some(true),
                     "low_text_ratio": low_ratio,
                     "candidates": source.low_text_pages.iter().take(24).copied().collect::<Vec<_>>(),
                     "reasons": if source.low_text_pages.is_empty() {
@@ -3340,6 +3423,10 @@ impl FolisiftServer {
                             "confidence": verification.as_ref().map(|value| value.confidence.clone()),
                             "verified": verification.as_ref().is_some_and(|value| value.verified),
                             "reason": verification.as_ref().and_then(|value| value.reason.clone()),
+                            "lexical_recall": verification.as_ref().map(|value| value.lexical_recall),
+                            "lexical_support": verification.as_ref().is_some_and(|value| value.lexical_support),
+                            "numeric_conflict": verification.as_ref().is_some_and(|value| value.numeric_conflict),
+                            "semantic": verification.as_ref().map_or("unavailable".to_string(), |value| value.semantic.clone()),
                         }));
                     }
                 }
@@ -3350,8 +3437,12 @@ impl FolisiftServer {
                 json!({
                     "line": claim.line,
                     "section": claim.section,
+                    "kind": claim.kind,
                     "severity": claim.severity,
                     "text": claim.text,
+                    "citation_origin": claim.citation_origin,
+                    "inherited_from_line": claim.inherited_from_line,
+                    "referenced": claim.referenced,
                     "missing_citation": claim.missing_citation,
                     "reference": claim.references.first(),
                     "reference_count": claim.references.len(),
@@ -3368,6 +3459,8 @@ impl FolisiftServer {
             report.total,
             report.referenced,
             report.unreferenced,
+            report.direct_referenced,
+            report.inherited_referenced,
             max,
             &rows,
         );
@@ -3376,10 +3469,14 @@ impl FolisiftServer {
                 "guide": guide.slug,
                 "checked": counts["checked"],
                 "missing": counts["missing"],
+                "uncited": counts["uncited"],
+                "unverified": counts["unverified"],
                 "checked_claim_lines": counts["checked_claim_lines"],
                 "total_claims": counts["total_claims"],
                 "referenced_total": counts["referenced_total"],
                 "unreferenced_total": counts["unreferenced_total"],
+                "direct_referenced_total": counts["direct_referenced_total"],
+                "inherited_referenced_total": counts["inherited_referenced_total"],
                 "budget": counts["budget"],
                 "claims": rows,
             }),
@@ -4273,6 +4370,8 @@ impl FolisiftServer {
             "output": out.display().to_string(),
             "total": report.total,
             "referenced": report.referenced,
+            "direct_referenced": report.direct_referenced,
+            "inherited_referenced": report.inherited_referenced,
             "unreferenced": report.unreferenced,
             "noise_filtered": report.noise_filtered,
             "max_claims": max_claims,
@@ -5076,6 +5175,10 @@ struct ClaimVerification {
     confidence: String,
     verified: bool,
     reason: Option<String>,
+    lexical_recall: f64,
+    lexical_support: bool,
+    numeric_conflict: bool,
+    semantic: String,
 }
 
 fn verification_rank(row: &Value) -> (u8, u8, usize) {
@@ -5099,27 +5202,29 @@ fn verify_claim(text: &str, claim: &str) -> Option<ClaimVerification> {
             confidence: "low".to_string(),
             verified: false,
             reason: Some("claim has no searchable terms".to_string()),
+            lexical_recall: 0.0,
+            lexical_support: false,
+            numeric_conflict: false,
+            semantic: "unavailable".to_string(),
         });
     }
-    let lines = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect::<Vec<_>>();
-    if lines.len() <= 2 {
-        return None;
-    }
-    let body = &lines[2..lines.len().saturating_sub(2).max(3)];
+    let numeric_claim = numeric_tokens(claim);
+    let body = normalize_text(
+        &text
+            .lines()
+            .filter(|line| !header_or_footer_line(line))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     let mut best: Option<(&str, Vec<String>)> = None;
-    let body_text = body.join(" ");
-    for sentence in body_text
+    for sentence in body
         .split_inclusive(['.', '!', '?'])
         .map(str::trim)
         .filter(|sentence| sentence.chars().count() > 15)
     {
-        let lower = sentence.to_lowercase();
         let matched = terms
             .iter()
-            .filter(|term| lower.contains(term.as_str()))
+            .filter(|term| sentence.contains(term.as_str()))
             .cloned()
             .collect::<Vec<_>>();
         if matched.len() > best.as_ref().map_or(0, |(_, value)| value.len()) {
@@ -5133,45 +5238,129 @@ fn verify_claim(text: &str, claim: &str) -> Option<ClaimVerification> {
             confidence: "low".to_string(),
             verified: false,
             reason: Some("no supporting sentence".to_string()),
+            lexical_recall: 0.0,
+            lexical_support: false,
+            numeric_conflict: false,
+            semantic: "unavailable".to_string(),
         });
     };
-    let ratio = match_terms.len() as f64 / terms.len() as f64;
-    let confidence = if ratio >= 0.8 {
+    let lexical_recall = match_terms.len() as f64 / terms.len() as f64;
+    let lexical_support = lexical_recall >= 0.60 && match_terms.len() >= 2;
+    let source_numeric = numeric_tokens(sentence);
+    let numeric_conflict = numeric_claim
+        .iter()
+        .any(|value| !source_numeric.iter().any(|source| source == value));
+    let verified = lexical_support && !numeric_conflict;
+    let confidence = if lexical_recall >= 0.8 {
         "high"
-    } else if ratio >= 0.5 {
+    } else if lexical_recall >= 0.6 {
         "medium"
     } else {
         "low"
     };
+    let reason = if numeric_conflict {
+        Some("number/date/unit conflict vetoes lexical support".to_string())
+    } else if !lexical_support {
+        Some("insufficient deterministic lexical support".to_string())
+    } else {
+        None
+    };
     Some(ClaimVerification {
-        snippet: (ratio >= 0.5).then(|| sentence.trim().chars().take(400).collect::<String>()),
+        snippet: Some(sentence.chars().take(400).collect()),
         match_terms,
         confidence: confidence.to_string(),
-        verified: ratio >= 0.5,
-        reason: (ratio < 0.5).then(|| "weak term overlap".to_string()),
+        verified,
+        reason,
+        lexical_recall,
+        lexical_support,
+        numeric_conflict,
+        semantic: "unavailable".to_string(),
     })
 }
 
-fn claim_terms(text: &str) -> Vec<String> {
-    const STOP: &[&str] = &[
-        "bir", "ile", "için", "olarak", "daha", "gibi", "olan", "ve", "bu", "the", "and", "for",
-        "with", "from", "this", "that", "ise", "ama", "ancak", "göre", "her",
-    ];
-    let mut terms = Vec::new();
-    for word in text
+fn header_or_footer_line(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') || line.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let lower = line.to_lowercase();
+    (lower.starts_with("sayfa ") || lower.contains("ders notları")) && line.chars().count() < 100
+}
+
+fn normalize_text(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    let text = text.nfkc().collect::<String>();
+    let text = text
         .replace(['*', '_', '`', '[', ']', '(', ')'], " ")
+        .replace("---", " ");
+    let without_citations = text
         .split_whitespace()
-    {
-        let word = word
-            .trim_matches(|character: char| !character.is_alphanumeric())
-            .to_lowercase();
-        if word.chars().count() >= 4 && !STOP.contains(&word.as_str()) && !terms.contains(&word) {
-            terms.push(word);
+        .filter(|word| !(word.starts_with('[') && word.ends_with(']')))
+        .collect::<Vec<_>>()
+        .join(" ");
+    without_citations.to_lowercase()
+}
+
+fn claim_terms(text: &str) -> Vec<String> {
+    normalize_text(text)
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 4 && !STOPWORDS.contains(word))
+        .map(ToString::to_string)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .take(12)
+        .collect()
+}
+
+fn numeric_tokens(text: &str) -> Vec<String> {
+    use unicode_normalization::UnicodeNormalization;
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for character in text.nfkc() {
+        if character.is_ascii_digit() || matches!(character, '.' | ',' | '%' | '/' | '-') {
+            current.push(character);
+        } else if !current.is_empty() {
+            if current.chars().any(|value| value.is_ascii_digit()) {
+                out.push(current.clone());
+            }
+            current.clear();
         }
     }
-    terms.truncate(8);
-    terms
+    if current.chars().any(|value| value.is_ascii_digit()) {
+        out.push(current);
+    }
+    out
 }
+
+const STOPWORDS: &[&str] = &[
+    "bir",
+    "ile",
+    "için",
+    "olarak",
+    "daha",
+    "gibi",
+    "olan",
+    "ve",
+    "bu",
+    "the",
+    "and",
+    "for",
+    "with",
+    "from",
+    "this",
+    "that",
+    "ise",
+    "ama",
+    "ancak",
+    "göre",
+    "her",
+    "olan",
+    "olduğu",
+    "şekilde",
+    "arasında",
+    "üzerine",
+    "hakkında",
+];
 
 fn citation_snippet(text: &str, query: &str) -> Option<String> {
     // Turkish uppercase `İ` expands when lowercased, so a byte offset in the
@@ -5276,17 +5465,23 @@ fn citation_summary(
     total_claims: usize,
     referenced_total: usize,
     unreferenced_total: usize,
+    direct_referenced: usize,
+    inherited_referenced: usize,
     max_claims: usize,
     rows: &[Value],
 ) -> Value {
     let checked = rows.len();
-    let missing = rows
+    let uncited = rows
+        .iter()
+        .filter(|row| row["referenced"].as_bool() != Some(true))
+        .count();
+    let unverified = rows
         .iter()
         .filter(|row| {
-            row["missing_citation"].as_bool() == Some(true)
-                || row["verified"].as_bool() != Some(true)
+            row["referenced"].as_bool() == Some(true) && row["verified"].as_bool() != Some(true)
         })
         .count();
+    let missing = uncited + unverified;
     let checked_claim_lines = rows
         .iter()
         .filter_map(|row| row["line"].as_u64())
@@ -5294,10 +5489,14 @@ fn citation_summary(
     json!({
         "checked": checked,
         "missing": missing,
+        "uncited": uncited,
+        "unverified": unverified,
         "checked_claim_lines": checked_claim_lines,
         "total_claims": total_claims,
         "referenced_total": referenced_total,
         "unreferenced_total": unreferenced_total,
+        "direct_referenced_total": direct_referenced,
+        "inherited_referenced_total": inherited_referenced,
         "budget": {
             "max_claims": max_claims,
             "truncated": total_claims > checked,
@@ -6288,8 +6487,8 @@ mod tests {
         let result = verify_claim(text, claim).expect("verification");
         assert!(result.verified, "{result:?}");
         let snippet = result.snippet.as_deref().unwrap_or_default();
-        assert!(snippet.contains("Alt işveren"));
-        assert!(!snippet.contains("Ders Notları"));
+        assert!(snippet.contains("alt işveren"), "{snippet}");
+        assert!(!snippet.contains("ders notları"), "{snippet}");
         assert!(!result.match_terms.is_empty());
     }
 
@@ -6311,16 +6510,42 @@ mod tests {
     }
 
     #[test]
+    fn numeric_conflict_and_advisory_semantics_do_not_fake_verification() {
+        let text = "Önceki cümle. Alt işveren 2020 yılında işçilerini çalıştırır. Son cümle.";
+        let claim = "Alt işveren 2026 yılında işçilerini çalıştırır.";
+        let result = verify_claim(text, claim).expect("verification");
+        assert!(result.numeric_conflict, "{result:?}");
+        assert!(!result.verified, "{result:?}");
+        assert_eq!(result.semantic, "unavailable");
+    }
+
+    #[test]
+    fn citation_verdicts_are_disjoint() {
+        let rows = vec![
+            serde_json::json!({"line": 1, "referenced": false, "verified": false}),
+            serde_json::json!({"line": 2, "referenced": true, "verified": false}),
+            serde_json::json!({"line": 3, "referenced": true, "verified": true}),
+        ];
+        let counts = citation_summary(3, 2, 1, 1, 1, 40, &rows);
+        assert_eq!(counts["uncited"], 1);
+        assert_eq!(counts["unverified"], 1);
+        assert_eq!(counts["missing"], 2);
+        assert!(counts["missing"].as_u64().unwrap() <= counts["checked"].as_u64().unwrap());
+    }
+
+    #[test]
     fn citation_counts_keep_checked_and_whole_guide_scopes_separate() {
         let rows = vec![
-            serde_json::json!({"line": 10, "verified": true, "missing_citation": false}),
-            serde_json::json!({"line": 20, "verified": true, "missing_citation": false}),
-            serde_json::json!({"line": 30, "verified": true, "missing_citation": false}),
-            serde_json::json!({"line": 40, "verified": true, "missing_citation": false}),
-            serde_json::json!({"line": 50, "verified": false, "missing_citation": false}),
+            serde_json::json!({"line": 10, "referenced": true, "verified": true}),
+            serde_json::json!({"line": 20, "referenced": true, "verified": true}),
+            serde_json::json!({"line": 30, "referenced": true, "verified": true}),
+            serde_json::json!({"line": 40, "referenced": true, "verified": true}),
+            serde_json::json!({"line": 50, "referenced": true, "verified": false}),
         ];
-        let counts = citation_summary(80, 5, 75, 40, &rows);
+        let counts = citation_summary(80, 5, 75, 2, 3, 40, &rows);
         assert_eq!(counts["checked"], 5);
+        assert_eq!(counts["unverified"], 1);
+        assert_eq!(counts["uncited"], 0);
         assert_eq!(counts["missing"], 1);
         assert_eq!(counts["unreferenced_total"], 75);
         assert_eq!(counts["total_claims"], 80);

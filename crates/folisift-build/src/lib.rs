@@ -4,6 +4,7 @@
 //! and revision gates cannot drift. Hosts still own their JSON presentation.
 
 pub mod gates;
+pub mod restyle;
 
 use std::path::{Path, PathBuf};
 
@@ -222,7 +223,9 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
         let mut audit_config = audit_config_for(workspace, &style)?;
         apply_audit_policy(&mut audit_config.options, &guide);
         let expected_h1 = expected_h1_titles(&markdown);
-        audit_config = audit_config.with_expected_h1(expected_h1);
+        audit_config = audit_config
+            .with_expected_h1(expected_h1)
+            .with_expected_toc(expected_toc_titles(&markdown));
         match folisift_parse::audit_pdf_with_config(audit_path, None, audit_config) {
             Ok(report) => {
                 if !report.passed && report.issues.is_empty() {
@@ -803,7 +806,9 @@ pub fn audit_guide(
     let mut config = audit_config_for(workspace, &guide.style())?;
     apply_audit_policy(&mut config.options, &guide);
     let markdown = std::fs::read_to_string(&guide.content).unwrap_or_default();
-    config = config.with_expected_h1(expected_h1_titles(&markdown));
+    config = config
+        .with_expected_h1(expected_h1_titles(&markdown))
+        .with_expected_toc(expected_toc_titles(&markdown));
     let pdf = pdf.map_or_else(|| guide.output.clone(), Path::to_path_buf);
     folisift_parse::audit_pdf_with_config(&pdf, expected_pages, config).map_err(Error::from)
 }
@@ -997,11 +1002,21 @@ pub fn audit_config_for(workspace: &Workspace, style: &StyleProfile) -> Result<A
     Ok(AuditConfig::from_tokens(&loaded.tokens))
 }
 
-/// Expected level-1 bookmarks come from the host-written Markdown render plan.
 pub fn expected_h1_titles(markdown: &str) -> Vec<String> {
     markdown
         .lines()
         .filter_map(|line| line.strip_prefix("# "))
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// Eligible TOC entries: level-1 and level-2 headings from the render plan.
+pub fn expected_toc_titles(markdown: &str) -> Vec<String> {
+    markdown
+        .lines()
+        .filter_map(|line| line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")))
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .map(ToString::to_string)

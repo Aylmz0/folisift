@@ -90,13 +90,38 @@ pub fn build(
 pub fn status(workspace: &Workspace, guide_slug: &str) -> CliResult<Value> {
     let guide = Guide::load(workspace, guide_slug)?;
     let statuses = diagram::statuses(&guide.slug, &guide.dir)?;
-    let ok = statuses.iter().all(|item| item.state == DiagramState::Ok);
+    let style = guide.style();
+    let loaded = styles::load_with(
+        workspace.root(),
+        &style.aesthetic,
+        Some(style.palette.as_str()),
+        Some(style.fonts.as_str()),
+    )?;
+    let theme = DiagramTheme::from_tokens(&loaded.tokens, &style.fonts);
+    let theme_digest = diagram::theme_digest(&theme)?;
+    let stale_ids = diagram::theme_stale_ids(&guide.dir, &theme_digest)?;
+    let ok = statuses.iter().all(|item| item.state == DiagramState::Ok) && stale_ids.is_empty();
+    let items = statuses
+        .iter()
+        .map(|item| {
+            let mut value = diagram::status_value(item);
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "theme_stale".to_string(),
+                    json!(stale_ids.contains(&item.id)),
+                );
+            }
+            value
+        })
+        .collect::<Vec<_>>();
     Ok(json!({
         "guide": guide.slug,
         "ok": ok,
         "d2_version": D2_VERSION,
         "schema_version": diagram::DIAGRAM_RESULT_SCHEMA_VERSION,
-        "items": statuses.iter().map(diagram::status_value).collect::<Vec<_>>(),
+        "theme_digest": theme_digest,
+        "theme_stale_ids": stale_ids,
+        "items": items,
     }))
 }
 

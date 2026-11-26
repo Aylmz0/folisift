@@ -27,6 +27,12 @@ forbids hidden network or model calls.
      reference.
 5. `qa.environment` and `qa.determinism` record that OCR/reranker are off unless
    explicitly enabled.
+6. Local OCR is produced only by the CLI into a gitignored, hash-identified
+   sidecar with verified `tessdata_path` and no runtime download. MCP tools read
+   existing sidecars (`visual_read`, `source_brief`, `source_insights` guidance)
+   and never spawn Tesseract, LiteParse OCR, a server or a download. Numbers,
+   dates, units and legal text remain `manual_review:true` regardless of
+   confidence, and raw OCR text is never committed by default.
 
 ## Consequences
 

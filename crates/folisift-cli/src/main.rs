@@ -530,6 +530,23 @@ enum VisualCommand {
         #[arg(long)]
         write: bool,
     },
+    /// Generate or read a local-only OCR sidecar for scanned source pages.
+    Read {
+        #[arg(long)]
+        guide: String,
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(long)]
+        ocr: bool,
+        #[arg(long, default_value = "tur")]
+        ocr_language: String,
+        #[arg(long, default_value_t = 300)]
+        dpi: u32,
+        #[arg(long, env = "FOLISIFT_TESSDATA_DIR")]
+        tessdata_dir: Option<PathBuf>,
+    },
     /// Extract one native image from a source page.
     Extract {
         #[arg(long)]
@@ -1619,46 +1636,25 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 fonts,
             } => {
                 let guide = Guide::load(&workspace, &guide)?;
-                let style = style.unwrap_or_else(|| guide.style().aesthetic.clone());
-                let before = std::fs::read_to_string(&guide.content)?;
-                let loaded = styles::load_with(
-                    workspace.root(),
-                    &style,
+                let plan = folisift_build::restyle::restyle_guide(
+                    &workspace,
+                    &guide,
+                    style.as_deref(),
                     palette.as_deref(),
                     fonts.as_deref(),
                 )?;
-                let mut profile = guide.style();
-                profile.aesthetic = style.clone();
-                profile.palette = loaded.palette.id.clone();
-                profile.fonts = loaded.fonts.id.clone();
-                styles::validate_profile(&loaded.pack, &profile)?;
-                let config_path = guide.dir.join("config.json");
-                let mut config: Value =
-                    serde_json::from_str(&std::fs::read_to_string(&config_path)?)?;
-                config["style"] = serde_json::to_value(&profile)?;
-                config["theme"] = Value::String(style.clone());
-                config["style_source"] = Value::String("explicit".to_string());
-                config["style_rationale"] = Value::String(format!(
-                    "Restyle chose {}; palette {} and fonts {} were validated against the pack.",
-                    loaded.pack.name, loaded.palette.id, loaded.fonts.id
-                ));
-                std::fs::write(
-                    &config_path,
-                    serde_json::to_string_pretty(&config)?
-                        + "
-",
-                )?;
-                let after = std::fs::read_to_string(&guide.content)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
-                        "guide": guide.slug,
-                        "style": style,
-                        "palette": loaded.palette.id,
-                        "fonts": loaded.fonts.id,
-                        "content_unchanged": before == after,
-                        "content_hash_before": folisift_render::content_hash(&before),
-                        "content_hash_after": folisift_render::content_hash(&after),
+                        "guide": plan.guide,
+                        "style": style.unwrap_or_else(|| guide.config.theme.clone()),
+                        "changed": plan.changed,
+                        "theme_digest_before": plan.theme_digest_before,
+                        "theme_digest_after": plan.theme_digest_after,
+                        "stale_diagram_ids": plan.stale_diagram_ids,
+                        "next": plan.rebuild_command,
+                        "content_unchanged": plan.content_unchanged,
+                        "d2_executed": false,
                     }))?
                 );
             }
@@ -1996,6 +1992,76 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     report.next = Some(5);
                 }
                 println!("{}", serde_json::to_string_pretty(&report)?);
+            }
+            VisualCommand::Read {
+                guide,
+                source,
+                pages,
+                ocr,
+                ocr_language,
+                dpi,
+                tessdata_dir,
+            } => {
+                let guide = Guide::load(&workspace, &guide)?;
+                let source = workspace.resolve_read(&source)?;
+                let source_id = source
+                    .file_stem()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("source");
+                let digest = blake3::hash(&std::fs::read(&source)?).to_hex().to_string();
+                let path = folisift_parse::sidecar_path(&guide.dir, source_id, &digest);
+                if ocr {
+                    let tessdata = tessdata_dir
+                        .or_else(|| {
+                            let local = workspace.root().join("data/tessdata");
+                            if local.is_dir() {
+                                Some(local)
+                            } else {
+                                std::env::var_os("HOME").map(|home| {
+                                    PathBuf::from(home).join(".local/lib/folisift/tessdata")
+                                })
+                            }
+                        })
+                        .ok_or("FOLISIFT_TESSDATA_DIR must point at verified tessdata")?;
+                    let content_digest = std::fs::read(&guide.content)
+                        .ok()
+                        .map(|bytes| blake3::hash(&bytes).to_hex().to_string());
+                    let sidecar = folisift_parse::build_ocr_sidecar(
+                        &source,
+                        content_digest.as_deref(),
+                        pages.as_deref(),
+                        &ocr_language,
+                        &tessdata,
+                        dpi,
+                    )
+                    .await?;
+                    let target = workspace.resolve_write(&path)?;
+                    if let Some(parent) = target.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let temporary = target.with_extension(format!("{}.tmp", std::process::id()));
+                    std::fs::write(&temporary, serde_json::to_string_pretty(&sidecar)? + "\n")?;
+                    std::fs::rename(&temporary, &target)?;
+                    println!("{}", serde_json::to_string_pretty(&sidecar)?);
+                } else {
+                    match folisift_parse::read_sidecar(&path, 20) {
+                        Ok(sidecar) => println!("{}", serde_json::to_string_pretty(&sidecar)?),
+                        Err(_) => println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "available": false,
+                                "next": format!(
+                                    "folisift visual read --guide {} --source {} --pages {} --ocr --ocr-language {} --dpi {}",
+                                    guide.slug,
+                                    source.display(),
+                                    pages.as_deref().unwrap_or("1-3"),
+                                    ocr_language,
+                                    dpi,
+                                ),
+                            }))?
+                        ),
+                    }
+                }
             }
             VisualCommand::Extract {
                 guide,
@@ -2664,7 +2730,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 fn ocr_check() -> Value {
     let feature = cfg!(feature = "ocr-tesseract");
-    let server = std::env::var_os("FOLISIFT_OCR_SERVER_URL").is_some();
     let binary = std::env::var_os("PATH")
         .and_then(|path| {
             std::env::split_paths(&path)
@@ -2672,27 +2737,40 @@ fn ocr_check() -> Value {
                 .find(|candidate| candidate.is_file())
         })
         .map(|path| path.display().to_string());
-    let mode = if server {
-        "server"
-    } else if feature {
-        "tesseract"
+    let tessdata = std::env::var_os("FOLISIFT_TESSDATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let local = PathBuf::from("data/tessdata");
+            if local.is_dir() {
+                Some(local)
+            } else {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".local/lib/folisift/tessdata"))
+            }
+        });
+    let tessdata_ok = tessdata
+        .as_ref()
+        .is_some_and(|dir| dir.join("tur.traineddata").is_file());
+    let available = feature && binary.is_some() && tessdata_ok;
+    let mode = if feature {
+        "local-tesseract-sidecar"
     } else {
         "disabled"
     };
     json!({
         "name": "ocr",
         "ok": true,
-        "available": server || feature,
+        "available": available,
         "mode": mode,
         "feature": feature,
         "binary": binary,
-        "server_url": server,
-        "detail": if server {
-            "HTTP OCR server configured for the CLI".to_string()
-        } else if feature {
-            "tesseract feature enabled; binary lookup is advisory".to_string()
+        "tessdata": tessdata.as_ref().map(|path| path.display().to_string()),
+        "tessdata_ok": tessdata_ok,
+        "server_url": false,
+        "detail": if available {
+            "local Tesseract and verified Turkish tessdata are ready for explicit CLI OCR"
         } else {
-            "OCR unavailable: build with `--features ocr-tesseract` or use `insights --ocr-server-url`".to_string()
+            "OCR unavailable: build with --features ocr-tesseract, install tesseract and bundle tur.traineddata"
         },
     })
 }

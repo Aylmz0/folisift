@@ -11,9 +11,11 @@ pub mod graph;
 pub mod heading;
 pub mod hint;
 pub mod insights;
+pub mod internal_links;
 pub mod inventory;
 pub mod layout;
 pub mod manifest;
+pub mod ocr;
 pub mod outline;
 pub mod parser;
 pub mod pdfium;
@@ -53,6 +55,7 @@ pub use hint::{
     heading_range_contains,
 };
 pub use insights::{extract_insights, extract_insights_with};
+pub use internal_links::{InternalLink, internal_links};
 pub use inventory::{CanonicalSection, Heading, Inventory, PageRow, SourceInventory, Totals};
 pub use layout::{
     BlockView, LAYOUT_SCHEMA_VERSION, LayoutBlock, LayoutBlockKind, LayoutCell, LayoutSummary,
@@ -62,6 +65,11 @@ pub use layout::{
 pub use manifest::{
     CoverageManifest, CoverageStatus, HeadingEvidence, ManifestRow, manifest_row_number,
     number_specs, row_key,
+};
+pub use ocr::{
+    OCR_PDFIUM_VERSION, OCR_PREPROCESSING_VERSION, OCR_RENDERER_VERSION,
+    OCR_SIDECAR_SCHEMA_VERSION, build_ocr_sidecar, read_sidecar, sidecar_path,
+    verify_ocr_environment,
 };
 pub use outline::{
     CanonicalHeading, HeadingOrigin, Outline, OutlineChapter, canonical_headings, skeleton_markdown,

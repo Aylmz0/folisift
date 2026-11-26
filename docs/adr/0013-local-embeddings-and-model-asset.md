@@ -42,6 +42,11 @@ product. The maintainer chose to make it part of the product.
 7. **FastEmbed is a fallback, not the default.** If the model2vec pilot fails
    Turkish quality, `fastembed-rs` can replace the `Embedder` adapter; the
    graph schema and MCP contract stay unchanged.
+8. **Claim verification stays lexical and deterministic.** Any semantic
+   similarity signal is advisory only (`semantic:"unavailable"` when no model
+   is loaded) and can never set `verified:true`. Verification requires
+   deterministic unique-term recall ≥0.60 with at least two matched terms and
+   no number/date/unit conflict on the cited page.
 
 ## Consequences
 

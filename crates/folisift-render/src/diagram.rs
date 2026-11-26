@@ -430,37 +430,84 @@ pub fn fit_report(
     })?;
     let aspect = source_width / source_height.max(1.0);
     let rendered_width_mm = content_width_mm * (width_percent / 100.0);
-    let rendered_height_mm = rendered_width_mm / aspect.max(0.01);
-    let page_share = rendered_height_mm / content_height_mm.max(1.0);
+    let fit_mode = spec.fit.as_deref().unwrap_or("contain");
+    let max_height_mm = spec
+        .max_height
+        .as_deref()
+        .and_then(parse_dimension_mm)
+        .unwrap_or(140.0);
+    let rendered_height_unbounded = rendered_width_mm / aspect.max(0.01);
+    let height_mm = match fit_mode {
+        "width" => rendered_height_unbounded,
+        "height" => max_height_mm,
+        _ => rendered_height_unbounded.min(max_height_mm),
+    };
+    let page_share = height_mm / content_height_mm.max(1.0);
     let fits_one_page = page_share <= 1.0;
-    let allow_page_span = spec.allow_page_span;
-    let fits = fits_one_page || allow_page_span;
+    let scale = rendered_width_mm / (source_width * 25.4 / 96.0).max(1.0);
+    let effective_font_pt = 28.0 * scale;
+    let fit_width = (max_height_mm * aspect / content_width_mm.max(1.0) * 100.0).clamp(50.0, 100.0);
+    let suggested_width_percent = if fits_one_page {
+        width_percent.clamp(50.0, 100.0)
+    } else {
+        fit_width
+    };
     let mut warnings = Vec::new();
-    if !fits_one_page && !allow_page_span {
+    let mut errors = Vec::new();
+    if !fits_one_page {
         warnings.push(format!(
-            "estimated height {rendered_height_mm:.1} mm exceeds the {content_height_mm:.1} mm content height; set allow_page_span=true or reduce width"
+            "estimated height {height_mm:.1} mm exceeds the {content_height_mm:.1} mm content height; reduce width or split the diagram"
+        ));
+    }
+    if effective_font_pt < 6.5 {
+        errors.push(format!(
+            "effective font size {effective_font_pt:.1} pt is below the 6.5 pt floor; split the diagram"
         ));
     }
     Ok(serde_json::json!({
         "id": id,
-        "ok": fits,
-        "state": if fits { "ok" } else { "invalid" },
+        "ok": fits_one_page && errors.is_empty(),
+        "state": if fits_one_page && errors.is_empty() { "ok" } else { "invalid" },
         "cached": true,
-        "status": if fits { "ok" } else { "invalid" },
+        "status": if fits_one_page && errors.is_empty() { "ok" } else { "invalid" },
         "schema_version": DIAGRAM_RESULT_SCHEMA_VERSION,
         "width_percent": width_percent,
+        "fit": fit_mode,
+        "max_height_mm": max_height_mm,
+        "suggested_width_percent": suggested_width_percent,
+        "effective_font_pt": effective_font_pt,
         "source_width": source_width,
         "source_height": source_height,
         "aspect_ratio": aspect,
         "rendered_width_mm": rendered_width_mm,
-        "rendered_height_mm": rendered_height_mm,
+        "rendered_height_mm": height_mm,
         "page_share": page_share,
         "fits_one_page": fits_one_page,
-        "allow_page_span": allow_page_span,
+        "allow_page_span": false,
         "warnings": warnings,
-        "errors": Vec::<String>::new(),
+        "errors": errors,
         "svg": null,
     }))
+}
+
+fn parse_dimension_mm(value: &str) -> Option<f64> {
+    let value = value.trim();
+    let (number, factor) = if let Some(number) = value.strip_suffix("mm") {
+        (number, 1.0)
+    } else if let Some(number) = value.strip_suffix("cm") {
+        (number, 10.0)
+    } else if let Some(number) = value.strip_suffix("pt") {
+        (number, 25.4 / 72.0)
+    } else if let Some(number) = value.strip_suffix("px") {
+        (number, 25.4 / 96.0)
+    } else {
+        (value, 1.0)
+    };
+    number
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .map(|value| value * factor)
 }
 
 fn svg_size(svg: &str) -> Option<(f64, f64)> {
@@ -681,6 +728,12 @@ pub fn validate_spec(spec: &DiagramSpec) -> Result<()> {
         if let Some(value) = value {
             validate_dimension(name, value)?;
         }
+    }
+    if spec.allow_page_span {
+        return Err(Error::Diagram(
+            "E_DIAGRAM_PAGE_SPAN: allow_page_span is not supported; split the diagram into one-page specs"
+                .to_string(),
+        ));
     }
     if let Some(fit) = &spec.fit
         && !matches!(fit.as_str(), "contain" | "width" | "height")
@@ -1669,6 +1722,7 @@ fn d2_quote(value: &str) -> String {
         match character {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
             '\n' | '\r' => out.push_str("\\n"),
             _ => out.push(character),
         }
@@ -2028,6 +2082,39 @@ pub fn statuses(guide_slug: &str, guide_root: &Path) -> Result<Vec<DiagramStatus
     }
     statuses.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(statuses)
+}
+
+/// IDs whose pre-generated SVG was rendered with another theme digest.
+pub fn theme_stale_ids(guide_root: &Path, current_digest: &str) -> Result<Vec<String>> {
+    let mut stale = Vec::new();
+    let directory = guide_root.join("data/diagrams");
+    if !directory.is_dir() {
+        return Ok(stale);
+    }
+    for entry in std::fs::read_dir(&directory).map_err(|error| Error::Io {
+        path: directory.clone(),
+        source: error,
+    })? {
+        let path = entry
+            .map_err(|error| Error::Io {
+                path: directory.clone(),
+                source: error,
+            })?
+            .path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if let Ok(Some(manifest)) = read_manifest(guide_root, id)
+            && manifest.theme_digest != current_digest
+        {
+            stale.push(id.to_string());
+        }
+    }
+    stale.sort();
+    Ok(stale)
 }
 
 fn guide_slug(guide_root: &Path) -> String {
@@ -2587,16 +2674,29 @@ mod tests {
     }
 
     #[test]
-    fn fit_report_rejects_a_tall_diagram_without_page_span() {
-        let spec = spec();
+    fn fit_report_rejects_a_tall_diagram_and_page_span_is_invalid() {
+        let mut spec = spec();
+        spec.fit = Some("width".to_string());
         let svg = r#"<svg width="100" height="400" viewBox="0 0 100 400"></svg>"#;
         let report = fit_report("tall", &spec, svg, 175.0, 250.0, 90.0).expect("fit");
         assert_eq!(report["fits_one_page"], false);
         assert_eq!(report["ok"], false);
+        assert!(report["suggested_width_percent"].as_f64().is_some());
         let mut allowed = spec.clone();
         allowed.allow_page_span = true;
-        let report = fit_report("tall", &allowed, svg, 175.0, 250.0, 90.0).expect("fit");
-        assert_eq!(report["ok"], true);
+        let error = validate_spec(&allowed).expect_err("page span");
+        assert!(error.to_string().contains("E_DIAGRAM_PAGE_SPAN"));
+    }
+
+    #[test]
+    fn fit_honours_max_height_and_contain() {
+        let mut spec = spec();
+        spec.max_height = Some("14cm".to_string());
+        spec.fit = Some("contain".to_string());
+        let svg = r#"<svg width="100" height="400" viewBox="0 0 100 400"></svg>"#;
+        let report = fit_report("tall", &spec, svg, 175.0, 250.0, 90.0).expect("fit");
+        assert_eq!(report["max_height_mm"], 140.0);
+        assert!(report["rendered_height_mm"].as_f64().unwrap() <= 140.0);
     }
 
     #[test]
@@ -2631,6 +2731,16 @@ mod tests {
         let mut out = String::new();
         graph_source(&spec, &DiagramTheme::default(), &mut out).expect("graph");
         assert!(out.contains("birinci satır\\nikinci satır"), "{out}");
+    }
+
+    #[test]
+    fn dollar_signs_are_escaped_for_d2() {
+        let mut spec = spec();
+        spec.nodes[0].label = "değişken ${name} ve $5".to_string();
+        let mut out = String::new();
+        graph_source(&spec, &DiagramTheme::default(), &mut out).expect("graph");
+        assert!(out.contains("\\${name}"), "{out}");
+        assert!(out.contains("\\$5"), "{out}");
     }
 
     #[test]

@@ -292,6 +292,8 @@ pub struct AuditConfig {
     /// Expected level-1 bookmark titles from the guide/render plan. `None`
     /// keeps standalone audit behavior; `Some` validates the complete set.
     pub expected_h1: Option<Vec<String>>,
+    /// Eligible TOC titles from the render plan. `None` means standalone audit.
+    pub expected_toc: Option<Vec<String>>,
     pub missing_glyph_detail_limit: usize,
     pub layout_violation_limit: usize,
 }
@@ -309,6 +311,7 @@ impl AuditConfig {
             footer_height_pt: options.margin_bottom_pt,
             options,
             expected_h1: None,
+            expected_toc: None,
             missing_glyph_detail_limit: MISSING_GLYPH_DETAIL_LIMIT,
             layout_violation_limit: LAYOUT_VIOLATION_LIMIT,
         }
@@ -338,6 +341,11 @@ impl AuditConfig {
 
     pub fn with_expected_h1(mut self, titles: impl IntoIterator<Item = String>) -> Self {
         self.expected_h1 = Some(titles.into_iter().collect());
+        self
+    }
+
+    pub fn with_expected_toc(mut self, titles: impl IntoIterator<Item = String>) -> Self {
+        self.expected_toc = Some(titles.into_iter().collect());
         self
     }
 }
@@ -381,8 +389,12 @@ pub struct LayoutAudit {
     /// Actual level-1 outline anchors used by chapter-split detection.
     pub h1_bookmarks: Vec<OutlineAnchor>,
     pub expected_h1: Option<Vec<String>>,
-    /// `None` when no render-plan expectation was supplied.
     pub h1_bookmark_set_ok: Option<bool>,
+    pub internal_links: usize,
+    pub internal_link_pages: Vec<usize>,
+    /// `full` only when a render-plan expectation was supplied.
+    pub toc_link_coverage: String,
+    pub toc_link_issues: Vec<String>,
     pub min_font_size: f64,
     pub body_font_size: f64,
     pub code_font_size: Option<f64>,
@@ -1012,6 +1024,35 @@ pub fn audit_pdf_with_config(
             options.max_line_chars
         ));
     }
+    let mut toc_link_issues = Vec::new();
+    let links = crate::internal_links::internal_links(path).unwrap_or_default();
+    let mut internal_link_pages = links.iter().map(|link| link.page).collect::<Vec<_>>();
+    internal_link_pages.sort_unstable();
+    internal_link_pages.dedup();
+    let toc_link_coverage = if let Some(expected) = &config.expected_toc {
+        if links.len() < expected.len() {
+            toc_link_issues.push(format!(
+                "TOC links: {} internal destinations for {} eligible entries",
+                links.len(),
+                expected.len()
+            ));
+        }
+        if let Some(page) = links
+            .iter()
+            .find(|link| link.dest_page == 0 || link.dest_page > pages)
+        {
+            toc_link_issues.push(format!(
+                "TOC link on page {} has invalid destination page {}",
+                page.page, page.dest_page
+            ));
+        }
+        "full".to_string()
+    } else {
+        "partial".to_string()
+    };
+    for issue in &toc_link_issues {
+        issues.push(issue.clone());
+    }
     let passed = issues.is_empty();
     let (layout_violations, layout_violations_truncated) = layout_violations.into_parts();
 
@@ -1047,6 +1088,10 @@ pub fn audit_pdf_with_config(
         h1_bookmarks,
         expected_h1,
         h1_bookmark_set_ok,
+        internal_links: links.len(),
+        internal_link_pages,
+        toc_link_coverage,
+        toc_link_issues,
         min_font_size: if min_font_size == f64::MAX {
             0.0
         } else {
