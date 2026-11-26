@@ -579,6 +579,8 @@ pub struct BuildGuideParams {
     pub content: Option<String>,
     pub output: Option<String>,
     pub check: Option<bool>,
+    /// Collect every independent gate failure; requires check=true.
+    pub all_gates: Option<bool>,
     #[serde(flatten)]
     pub response: OutputOptions,
 }
@@ -2274,6 +2276,7 @@ impl FolisiftServer {
                 content: params.content.map(std::path::PathBuf::from),
                 output: params.output.map(std::path::PathBuf::from),
                 check: params.check.unwrap_or(true),
+                all_gates: params.all_gates.unwrap_or(false),
             },
         )
         .await
@@ -2288,6 +2291,7 @@ impl FolisiftServer {
                             "draft_path": draft_path.map(|path| path.display().to_string()),
                             "diagnostic": diagnostic,
                             "message": message,
+                            "gates": error.gate_report().map(bounded_gate_report),
                         }),
                         format!(
                             "Build {} failed; draft kept; next: fix the named gate failure",
@@ -2353,6 +2357,7 @@ impl FolisiftServer {
                     "section_pages": outcome.section_pages,
                     "outline": outcome.outline,
                     "parse_cache_hit": outcome.parse_cache_hit,
+                    "gates": bounded_gate_report(&outcome.gates),
                 }),
                 &params.response,
             ),
@@ -5326,6 +5331,47 @@ fn sync_returned_pages(value: &mut Value) {
         })
         .unwrap_or(0);
     object.insert("returned_pages".to_string(), json!(returned));
+}
+
+fn bounded_gate_report(report: &folisift_build::gates::GateReport) -> Value {
+    let gates = report
+        .gates
+        .iter()
+        .take(16)
+        .map(|gate| {
+            let issues = gate
+                .issues
+                .iter()
+                .take(8)
+                .map(|issue| {
+                    json!({
+                        "code": issue.code,
+                        "severity": issue.severity,
+                        "page": issue.page,
+                        "path": issue.path,
+                        "bbox": issue.bbox,
+                        "report_ref": issue.report_ref,
+                        "message": issue.message.chars().take(500).collect::<String>(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            json!({
+                "name": gate.name,
+                "status": gate.status,
+                "blocked_by": gate.blocked_by,
+                "reason": gate.reason.as_ref().map(|text| text.chars().take(500).collect::<String>()),
+                "issues": issues,
+                "issues_truncated": gate.issues.len() > 8,
+                "report_ref": gate.report_ref,
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "passed": report.passed,
+        "draft_path": report.draft_path,
+        "gates": gates,
+        "gates_truncated": report.gates.len() > 16,
+    })
 }
 
 fn shape_response(mut value: Value, options: &OutputOptions) -> Value {

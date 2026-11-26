@@ -192,6 +192,9 @@ enum Command {
         /// Run the coverage gate and fail on a missing section.
         #[arg(long)]
         check: bool,
+        /// Collect all independent gate failures instead of failing fast.
+        #[arg(long, requires = "check")]
+        all_gates: bool,
     },
     /// Per-section page budget with concrete cut/move suggestions.
     Budget {
@@ -1889,17 +1892,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             content,
             output,
             check,
+            all_gates,
         } => {
-            let outcome = build_guide(
+            let outcome = match build_guide(
                 &workspace,
                 folisift_build::BuildRequest {
                     slug: guide,
                     content,
                     output,
                     check,
+                    all_gates,
                 },
             )
-            .await?;
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    if let Some(report) = error.gate_report() {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "passed": false,
+                                "draft_path": report.draft_path,
+                                "gates": report.gates,
+                            }))?
+                        );
+                    }
+                    return Err(error.into());
+                }
+            };
             let coverage = outcome.coverage.as_ref().map(|report| {
                 json!({
                     "passed": report.passed,
@@ -1936,6 +1957,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "section_pages": outcome.section_pages,
                     "outline": outcome.outline,
                     "parse_cache_hit": outcome.parse_cache_hit,
+                    "gates": outcome.gates,
                 }))?
             );
         }

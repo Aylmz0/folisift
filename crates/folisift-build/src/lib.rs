@@ -3,9 +3,11 @@
 //! Both hosts call this service so structure, genre, layout, coverage, visual
 //! and revision gates cannot drift. Hosts still own their JSON presentation.
 
+pub mod gates;
+
 use std::path::{Path, PathBuf};
 
-use folisift_core::{Guide, StyleProfile, Workspace, gates, version};
+use folisift_core::{Guide, StyleProfile, Workspace, gates as core_gates, version};
 use folisift_parse::{
     AuditOptions, CoverageManifest, GuideVisualReport, Inventory, LayoutAudit, VisualAudit,
     analyze_sources, check_coverage,
@@ -28,6 +30,7 @@ pub enum Error {
     BuildFailure {
         message: String,
         draft_path: Option<PathBuf>,
+        report: gates::GateReport,
     },
 }
 
@@ -39,7 +42,15 @@ impl Error {
             Self::BuildFailure {
                 message,
                 draft_path,
+                ..
             } => Some((message, draft_path.as_deref())),
+            _ => None,
+        }
+    }
+
+    pub fn gate_report(&self) -> Option<&gates::GateReport> {
+        match self {
+            Self::BuildFailure { report, .. } => Some(report),
             _ => None,
         }
     }
@@ -51,6 +62,7 @@ pub struct BuildRequest {
     pub content: Option<PathBuf>,
     pub output: Option<PathBuf>,
     pub check: bool,
+    pub all_gates: bool,
 }
 
 #[derive(Debug)]
@@ -72,6 +84,7 @@ pub struct BuildOutcome {
     pub parse_cache_hit: bool,
     pub coverage_source: Option<String>,
     pub coverage_warning: Option<String>,
+    pub gates: gates::GateReport,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -81,19 +94,53 @@ pub struct SectionPage {
     pub matched_outline: String,
 }
 
-fn fail_with_draft(message: String, staged: &mut Option<StagedPdf>) -> Error {
+fn record_failure(report: &mut gates::GateReport, name: &str, messages: Vec<String>) {
+    report.push(gates::GateResult::fail(
+        name,
+        messages
+            .into_iter()
+            .map(|message| gates::GateIssue::new("BUILD_GATE", message))
+            .collect(),
+    ));
+}
+
+macro_rules! gate_failure {
+    ($report:expr, $request:expr, $name:expr, $message:expr, $staged:expr) => {{
+        let message = $message;
+        record_failure($report, $name, vec![message.clone()]);
+        if !$request.all_gates {
+            return Err(fail_with_draft(message, $staged, $report.clone()));
+        }
+    }};
+}
+
+fn fail_with_draft(
+    message: String,
+    staged: &mut Option<StagedPdf>,
+    report: gates::GateReport,
+) -> Error {
     let draft_path = staged.take().and_then(|staged| staged.persist_draft().ok());
     let mut message = message;
     if let Some(path) = &draft_path {
         message.push_str(&format!("\ndraft_path: {}", path.display()));
     }
+    let mut report = report;
+    report.complete_missing();
+    let report_draft_path = draft_path.as_ref().map(|path| path.display().to_string());
+    report.draft_path = report_draft_path.clone();
+    report = report.finish(false, report_draft_path);
     Error::BuildFailure {
         message,
         draft_path,
+        report,
     }
 }
 
 pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<BuildOutcome> {
+    if request.all_gates && !request.check {
+        return Err(Error::Message("all_gates requires check=true".to_string()));
+    }
+    let mut gate_report = gates::GateReport::new();
     let guide = Guide::load(workspace, &request.slug)?;
     let content_path = match &request.content {
         Some(path) => workspace.resolve_read(path)?,
@@ -158,43 +205,83 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
     let mut coverage_source = None;
     let mut coverage_warning = None;
     if request.check {
-        let issues = gates::genre_issues(&style.structure, &markdown);
+        let issues = core_gates::genre_issues(&style.structure, &markdown);
         if !issues.is_empty() {
-            return Err(fail_with_draft(
+            gate_failure!(
+                &mut gate_report,
+                request,
+                "grammar",
                 format!(
                     "{} grammar failed:\n- {}",
                     style.structure,
                     issues.join("\n- ")
                 ),
-                &mut staged,
-            ));
+                &mut staged
+            );
         }
         let mut audit_options = audit_options_for(workspace, &style)?;
         apply_audit_policy(&mut audit_options, &guide);
-        let report = folisift_parse::audit_pdf_with(audit_path, None, audit_options)?;
-        if !report.underfilled_pages.is_empty() {
-            let pages = report
-                .underfilled_pages
+        match folisift_parse::audit_pdf_with(audit_path, None, audit_options) {
+            Ok(report) => {
+                if !report.underfilled_pages.is_empty() {
+                    let pages = report
+                        .underfilled_pages
+                        .iter()
+                        .map(|page| page.page)
+                        .collect::<Vec<_>>();
+                    gate_failure!(
+                        &mut gate_report,
+                        request,
+                        "rendered-artifact",
+                        format!("underfilled body pages: {pages:?}"),
+                        &mut staged
+                    );
+                }
+                let mut page_issues = core_gates::page_count_issues(&style.structure, report.pages);
+                page_issues.extend(core_gates::page_range_issues(
+                    guide.config.target_pages.as_deref(),
+                    report.pages,
+                ));
+                if !page_issues.is_empty() {
+                    gate_failure!(
+                        &mut gate_report,
+                        request,
+                        "page-budget",
+                        page_issues.join("\n"),
+                        &mut staged
+                    );
+                }
+                layout = Some(report);
+            }
+            Err(error) => {
+                gate_failure!(
+                    &mut gate_report,
+                    request,
+                    "rendered-artifact",
+                    error.to_string(),
+                    &mut staged
+                );
+            }
+        }
+        if layout.is_some() {
+            if !gate_report
+                .gates
                 .iter()
-                .map(|page| page.page)
-                .collect::<Vec<_>>();
-            return Err(fail_with_draft(
-                format!("underfilled body pages: {pages:?}"),
-                &mut staged,
-            ));
+                .any(|gate| gate.name == "rendered-artifact")
+            {
+                gate_report.push(gates::GateResult::pass("rendered-artifact"));
+            }
+            if !gate_report
+                .gates
+                .iter()
+                .any(|gate| gate.name == "page-budget")
+            {
+                gate_report.push(gates::GateResult::pass("page-budget"));
+            }
         }
-        let mut page_issues = gates::page_count_issues(&style.structure, report.pages);
-        page_issues.extend(gates::page_range_issues(
-            guide.config.target_pages.as_deref(),
-            report.pages,
-        ));
-        if !page_issues.is_empty() {
-            return Err(fail_with_draft(page_issues.join("\n"), &mut staged));
-        }
-        layout = Some(report);
 
-        let coverage_gate = gates::uses_course_coverage(&style.structure)
-            || gates::uses_revision_coverage(&style.structure);
+        let coverage_gate = core_gates::uses_course_coverage(&style.structure)
+            || core_gates::uses_revision_coverage(&style.structure);
         let manifest_gate = guide
             .config
             .audit
@@ -203,11 +290,20 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
         if let Some(gate) = manifest_gate
             && !matches!(gate, "combined" | "review" | "generated" | "legacy")
         {
+            record_failure(
+                &mut gate_report,
+                "config",
+                vec![format!(
+                    "unknown manifest_gate {gate:?}; use combined, review, generated or legacy"
+                )],
+            );
+            gate_report.block(&["visual", "coverage"], "config");
             return Err(fail_with_draft(
                 format!(
                     "unknown manifest_gate {gate:?}; use combined, review, generated or legacy"
                 ),
                 &mut staged,
+                gate_report.clone(),
             ));
         }
         let visual_gate = guide
@@ -217,9 +313,18 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
             .and_then(|policy| policy.visual_gate.as_deref())
             .unwrap_or("warn");
         if !matches!(visual_gate, "off" | "warn" | "required") {
+            record_failure(
+                &mut gate_report,
+                "config",
+                vec![format!(
+                    "unknown visual_gate {visual_gate:?}; use off, warn or required"
+                )],
+            );
+            gate_report.block(&["visual", "coverage"], "config");
             return Err(fail_with_draft(
                 format!("unknown visual_gate {visual_gate:?}; use off, warn or required"),
                 &mut staged,
+                gate_report.clone(),
             ));
         }
         let include_figures = visual_gate != "off";
@@ -230,10 +335,23 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
         }
         let needs_inventory = coverage_gate || audit_exists || visual_gate == "required";
         let inventory = if needs_inventory {
-            let (inventory, cached) = load_inventory(&guide).await?;
-            parse_cache_hit = cached;
-            Some(inventory)
+            match load_inventory(&guide).await {
+                Ok((inventory, cached)) => {
+                    parse_cache_hit = cached;
+                    Some(inventory)
+                }
+                Err(error) => {
+                    record_failure(&mut gate_report, "inventory", vec![error.to_string()]);
+                    gate_report.block(&["visual", "coverage"], "inventory");
+                    return Err(fail_with_draft(
+                        error.to_string(),
+                        &mut staged,
+                        gate_report.clone(),
+                    ));
+                }
+            }
         } else {
+            gate_report.push(gates::GateResult::pass("inventory"));
             None
         };
 
@@ -244,121 +362,157 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
                     || (include_figures && (audit_exists || visual_gate == "required")));
             if needs_visual {
                 if audit_exists {
-                    let audit = VisualAudit::load(&guide.visual_audit())?;
-                    let intentional = guide
-                        .config
-                        .audit
-                        .as_ref()
-                        .map_or(&[][..], |policy| policy.intentional_pages.as_slice());
-                    let min_score = guide
-                        .config
-                        .audit
-                        .as_ref()
-                        .and_then(|policy| policy.visual_min_score)
-                        .unwrap_or(50);
-                    let mut report = audit.validate_with_gate(
-                        std::path::Path::new(""),
-                        inventory,
-                        &guide.dir,
-                        visual_gate,
-                        intentional,
-                        u32::from(min_score),
-                    );
-                    report.visual_gate = visual_gate.to_string();
-                    report.advisory = visual_gate != "required";
-                    if visual_gate == "required" && report.basis != "candidates" {
-                        return Err(fail_with_draft(
-                            format!(
-                                "visual gate is required but data/visual-candidates.json is missing or stale; run `folisift visual candidates --guide {} --source <source> --write`",
-                                guide.slug
-                            ),
-                            &mut staged,
-                        ));
-                    }
-                    if let Some(budget) = guide
-                        .config
-                        .audit
-                        .as_ref()
-                        .and_then(|policy| policy.visual_budget.as_ref())
-                    {
-                        if !matches!(budget.mode.as_str(), "warn" | "required") {
-                            return Err(fail_with_draft(
+                    let loaded_audit = match VisualAudit::load(&guide.visual_audit()) {
+                        Ok(audit) => Some(audit),
+                        Err(error) => {
+                            gate_failure!(
+                                &mut gate_report,
+                                request,
+                                "visual",
+                                error.to_string(),
+                                &mut staged
+                            );
+                            None
+                        }
+                    };
+                    if let Some(audit) = loaded_audit {
+                        let intentional = guide
+                            .config
+                            .audit
+                            .as_ref()
+                            .map_or(&[][..], |policy| policy.intentional_pages.as_slice());
+                        let min_score = guide
+                            .config
+                            .audit
+                            .as_ref()
+                            .and_then(|policy| policy.visual_min_score)
+                            .unwrap_or(50);
+                        let mut report = audit.validate_with_gate(
+                            std::path::Path::new(""),
+                            inventory,
+                            &guide.dir,
+                            visual_gate,
+                            intentional,
+                            u32::from(min_score),
+                        );
+                        report.visual_gate = visual_gate.to_string();
+                        report.advisory = visual_gate != "required";
+                        if visual_gate == "required" && report.basis != "candidates" {
+                            gate_failure!(
+                                &mut gate_report,
+                                request,
+                                "visual",
                                 format!(
-                                    "unknown visual_budget.mode {:?}; use warn or required",
-                                    budget.mode
+                                    "visual gate is required but data/visual-candidates.json is missing or stale; run `folisift visual candidates --guide {} --source <source> --write`",
+                                    guide.slug
                                 ),
-                                &mut staged,
-                            ));
+                                &mut staged
+                            );
                         }
-                        let embedded = audit
-                            .source_pages
-                            .iter()
-                            .filter(|entry| {
-                                matches!(entry.decision.as_str(), "embed_crop" | "embed_image")
-                            })
-                            .count();
-                        let mut over = Vec::new();
-                        if let Some(max) = budget.max_per_guide
-                            && embedded > max
+                        if let Some(budget) = guide
+                            .config
+                            .audit
+                            .as_ref()
+                            .and_then(|policy| policy.visual_budget.as_ref())
                         {
-                            over.push(format!(
-                                "guide has {embedded} embedded visuals; soft max is {max}"
-                            ));
-                        }
-                        if let Some(max) = budget.max_per_source {
-                            let mut per_source = std::collections::BTreeMap::<&str, usize>::new();
-                            for entry in &audit.source_pages {
-                                if matches!(entry.decision.as_str(), "embed_crop" | "embed_image") {
-                                    *per_source.entry(entry.source.as_str()).or_default() += 1;
-                                }
+                            if !matches!(budget.mode.as_str(), "warn" | "required") {
+                                gate_failure!(
+                                    &mut gate_report,
+                                    request,
+                                    "visual-budget",
+                                    format!(
+                                        "unknown visual_budget.mode {:?}; use warn or required",
+                                        budget.mode
+                                    ),
+                                    &mut staged
+                                );
                             }
-                            for (source, count) in per_source {
-                                if count > max {
-                                    over.push(format!(
+                            let embedded = audit
+                                .source_pages
+                                .iter()
+                                .filter(|entry| {
+                                    matches!(entry.decision.as_str(), "embed_crop" | "embed_image")
+                                })
+                                .count();
+                            let mut over = Vec::new();
+                            if let Some(max) = budget.max_per_guide
+                                && embedded > max
+                            {
+                                over.push(format!(
+                                    "guide has {embedded} embedded visuals; soft max is {max}"
+                                ));
+                            }
+                            if let Some(max) = budget.max_per_source {
+                                let mut per_source =
+                                    std::collections::BTreeMap::<&str, usize>::new();
+                                for entry in &audit.source_pages {
+                                    if matches!(
+                                        entry.decision.as_str(),
+                                        "embed_crop" | "embed_image"
+                                    ) {
+                                        *per_source.entry(entry.source.as_str()).or_default() += 1;
+                                    }
+                                }
+                                for (source, count) in per_source {
+                                    if count > max {
+                                        over.push(format!(
                                         "{source} has {count} embedded visuals; soft max is {max}"
                                     ));
+                                    }
                                 }
                             }
-                        }
-                        if let Some(percent) = budget.max_visual_page_share_percent
-                            && inventory.totals.pages > 0
-                            && (embedded * 100) / inventory.totals.pages > usize::from(percent)
-                        {
-                            over.push(format!(
+                            if let Some(percent) = budget.max_visual_page_share_percent
+                                && inventory.totals.pages > 0
+                                && (embedded * 100) / inventory.totals.pages > usize::from(percent)
+                            {
+                                over.push(format!(
                                 "embedded visuals cover {}% of source pages; soft max is {percent}%",
                                 (embedded * 100) / inventory.totals.pages
                             ));
-                        }
-                        if !over.is_empty() {
-                            let message = format!("visual budget: {}", over.join("; "));
-                            if budget.mode == "required" {
-                                return Err(fail_with_draft(message, &mut staged));
                             }
-                            report.warnings.push(message);
+                            if !over.is_empty() {
+                                let message = format!("visual budget: {}", over.join("; "));
+                                if budget.mode == "required" {
+                                    gate_failure!(
+                                        &mut gate_report,
+                                        request,
+                                        "visual-budget",
+                                        message.clone(),
+                                        &mut staged
+                                    );
+                                }
+                                report.warnings.push(message);
+                            }
                         }
+                        let passed = report.passed;
+                        visual_passed = Some(passed);
+                        if !passed {
+                            gate_failure!(
+                                &mut gate_report,
+                                request,
+                                "visual",
+                                format!(
+                                    "visual audit failed: {} low-text missing, {} figure/table missing, {} unresolved",
+                                    report.missing_low_text.len(),
+                                    report.missing_figures.len(),
+                                    report.unresolved.len()
+                                ),
+                                &mut staged
+                            );
+                        }
+                        visual = Some(report);
                     }
-                    let passed = report.passed;
-                    visual_passed = Some(passed);
-                    if !passed {
-                        return Err(fail_with_draft(
-                            format!(
-                                "visual audit failed: {} low-text missing, {} figure/table missing, {} unresolved",
-                                report.missing_low_text.len(),
-                                report.missing_figures.len(),
-                                report.unresolved.len()
-                            ),
-                            &mut staged,
-                        ));
-                    }
-                    visual = Some(report);
                 } else {
-                    return Err(fail_with_draft(
+                    gate_failure!(
+                        &mut gate_report,
+                        request,
+                        "visual",
                         format!(
                             "visual audit is required ({visual_gate}) but visual-audit.json is missing; {} low-text page(s) need decisions",
                             low_text_pages
                         ),
-                        &mut staged,
-                    ));
+                        &mut staged
+                    );
                 }
             }
         }
@@ -367,19 +521,22 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
             let inventory = inventory.as_ref().ok_or_else(|| {
                 Error::Message("inventory unavailable for the coverage gate".to_string())
             })?;
-            if gates::uses_revision_coverage(&style.structure) {
+            if core_gates::uses_revision_coverage(&style.structure) {
                 let report = folisift_parse::revision_coverage_report(inventory, &markdown);
                 if let Some(path) = &guide.coverage {
                     report.write_markdown(path)?;
                 }
                 if !report.passed {
-                    return Err(fail_with_draft(
+                    gate_failure!(
+                        &mut gate_report,
+                        request,
+                        "coverage",
                         format!(
                             "revision source coverage failed:\n- {}",
                             report.issues.join("\n- ")
                         ),
-                        &mut staged,
-                    ));
+                        &mut staged
+                    );
                 }
                 revision_coverage = true;
             } else {
@@ -389,44 +546,104 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
                     .as_ref()
                     .and_then(|policy| policy.manifest_gate.as_deref())
                     == Some("generated");
-                let selected = select_coverage_manifest(&guide, None, allow_generated)?;
-                coverage_source = Some(selected.source);
-                coverage_warning = selected.warning;
-                let report = if let Some(manifest) = selected.manifest {
-                    manifest.report(inventory, &markdown)
-                } else {
-                    check_coverage(inventory, &markdown, folisift_parse::DEFAULT_THRESHOLD)
+                let selected = match select_coverage_manifest(&guide, None, allow_generated) {
+                    Ok(selected) => Some(selected),
+                    Err(error) => {
+                        gate_failure!(
+                            &mut gate_report,
+                            request,
+                            "coverage",
+                            error.to_string(),
+                            &mut staged
+                        );
+                        None
+                    }
                 };
-                if let Some(path) = &guide.coverage {
-                    report.write_markdown(path)?;
+                if let Some(selected) = selected {
+                    coverage_source = Some(selected.source);
+                    coverage_warning = selected.warning;
+                    let report = if let Some(manifest) = selected.manifest {
+                        manifest.report(inventory, &markdown)
+                    } else {
+                        check_coverage(inventory, &markdown, folisift_parse::DEFAULT_THRESHOLD)
+                    };
+                    if let Some(path) = &guide.coverage {
+                        report.write_markdown(path)?;
+                    }
+                    if !report.passed {
+                        gate_failure!(
+                            &mut gate_report,
+                            request,
+                            "coverage",
+                            format!(
+                                "coverage gate failed: {}/{} headings missing, {} empty sections",
+                                report.missing,
+                                report.total,
+                                report.empty_sections.len()
+                            ),
+                            &mut staged
+                        );
+                    }
+                    coverage = Some(report);
                 }
-                if !report.passed {
-                    return Err(fail_with_draft(
-                        format!(
-                            "coverage gate failed: {}/{} headings missing, {} empty sections",
-                            report.missing,
-                            report.total,
-                            report.empty_sections.len()
-                        ),
-                        &mut staged,
-                    ));
-                }
-                coverage = Some(report);
             }
+        } else {
+            gate_report.push(gates::GateResult::pass("coverage"));
         }
+        if !gate_report.gates.iter().any(|gate| gate.name == "visual") {
+            gate_report.push(gates::GateResult::pass("visual"));
+        }
+        if !gate_report.gates.iter().any(|gate| gate.name == "config") {
+            gate_report.push(gates::GateResult::pass("config"));
+        }
+        if !gate_report.gates.iter().any(|gate| gate.name == "grammar") {
+            gate_report.push(gates::GateResult::pass("grammar"));
+        }
+        if !gate_report.failures().is_empty() {
+            return Err(fail_with_draft(
+                gate_report
+                    .failures()
+                    .iter()
+                    .filter_map(|gate| {
+                        gate.reason
+                            .clone()
+                            .or_else(|| gate.issues.first().map(|issue| issue.message.clone()))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                &mut staged,
+                gate_report.clone(),
+            ));
+        }
+    } else {
+        gate_report.push(gates::GateResult::not_run("grammar"));
+        gate_report.push(gates::GateResult::not_run("rendered-artifact"));
+        gate_report.push(gates::GateResult::not_run("page-budget"));
+        gate_report.push(gates::GateResult::not_run("config"));
+        gate_report.push(gates::GateResult::not_run("inventory"));
+        gate_report.push(gates::GateResult::not_run("visual"));
+        gate_report.push(gates::GateResult::not_run("coverage"));
     }
     let coverage_passed = coverage
         .as_ref()
         .map(|report| report.passed)
         .or(revision_coverage.then_some(true));
     let passed = request.check.then(|| {
-        gates::top_level_passed(
+        core_gates::top_level_passed(
             layout.as_ref().is_some_and(|report| report.passed),
             genre_ok,
             coverage_passed,
             visual_passed,
         )
     });
+    if passed == Some(false) {
+        return Err(fail_with_draft(
+            "one or more build gates did not pass".to_string(),
+            &mut staged,
+            gate_report.clone(),
+        ));
+    }
+    gate_report = gate_report.finish(passed.unwrap_or(false), None);
     if let Some(staged) = staged {
         staged.commit()?;
     }
@@ -455,6 +672,7 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
         parse_cache_hit,
         coverage_source,
         coverage_warning,
+        gates: gate_report,
     })
 }
 
@@ -571,6 +789,7 @@ pub async fn qa(workspace: &Workspace, slug: &str) -> Result<serde_json::Value> 
             content: None,
             output: None,
             check: true,
+            all_gates: false,
         },
     )
     .await?;
@@ -956,7 +1175,57 @@ impl Drop for StagedPdf {
 
 #[cfg(test)]
 mod tests {
-    use super::{attribute_sections, count_files};
+    use super::{attribute_sections, count_files, fail_with_draft};
+    use crate::gates::{GateReport, GateResult, GateStatus};
+
+    #[test]
+    fn failed_check_keeps_official_pdf_and_emits_draft() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let output = root.path().join("guide.pdf");
+        std::fs::write(&output, b"official").expect("official");
+        let mut staged = Some(crate::StagedPdf::create(&output, b"draft").expect("stage"));
+        let mut report = GateReport::new();
+        report.push(GateResult::fail(
+            "grammar",
+            vec![crate::gates::GateIssue::new("GRAMMAR", "invalid")],
+        ));
+        let error = fail_with_draft("invalid".to_string(), &mut staged, report);
+        assert_eq!(std::fs::read(&output).expect("official"), b"official");
+        let report = error.gate_report().expect("typed report");
+        assert!(!report.passed);
+        assert!(
+            report
+                .draft_path
+                .as_deref()
+                .is_some_and(|path| path.ends_with("guide_draft.pdf"))
+        );
+        assert_eq!(report.gates[0].status, GateStatus::Fail);
+        assert!(
+            report
+                .gates
+                .iter()
+                .any(|gate| gate.status == GateStatus::NotRun)
+        );
+    }
+
+    #[tokio::test]
+    async fn all_gates_requires_checked_build() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workspace = folisift_core::Workspace::open(root.path()).expect("workspace");
+        let error = crate::build(
+            &workspace,
+            crate::BuildRequest {
+                slug: "missing".to_string(),
+                content: None,
+                output: None,
+                check: false,
+                all_gates: true,
+            },
+        )
+        .await
+        .expect_err("invalid combination");
+        assert!(error.to_string().contains("all_gates requires check=true"));
+    }
 
     #[test]
     fn attributes_sections_to_actual_pdf_pages() {
