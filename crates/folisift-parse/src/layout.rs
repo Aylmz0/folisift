@@ -9,8 +9,10 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result, io};
+use crate::font_program::{FontCodeEvidence, FontProgramRecord, RawPageText};
+use crate::text_normalize::{FONT_MAPPING_CORPUS_VERSION, TEXT_NORMALIZATION_VERSION};
 
-pub const LAYOUT_SCHEMA_VERSION: u32 = 1;
+pub const LAYOUT_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
@@ -172,6 +174,18 @@ pub struct SourceLayout {
     pub schema_version: u32,
     pub source: String,
     pub page_count: usize,
+    #[serde(default)]
+    pub text_normalization_version: u32,
+    #[serde(default)]
+    pub font_mapping_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_pages: Vec<RawPageText>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_programs: Vec<FontProgramRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_code_evidence: Vec<FontCodeEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub normalization_warnings: Vec<String>,
     pub pages: Vec<PageLayout>,
 }
 
@@ -181,8 +195,29 @@ impl SourceLayout {
             schema_version: LAYOUT_SCHEMA_VERSION,
             source: source.into(),
             page_count,
+            text_normalization_version: TEXT_NORMALIZATION_VERSION,
+            font_mapping_version: FONT_MAPPING_CORPUS_VERSION,
+            raw_pages: Vec::new(),
+            font_programs: Vec::new(),
+            font_code_evidence: Vec::new(),
+            normalization_warnings: Vec::new(),
             pages,
         }
+    }
+
+    pub fn with_normalization(mut self, report: crate::font_program::NormalizationReport) -> Self {
+        self.text_normalization_version = report.text_normalization_version;
+        self.font_mapping_version = report.font_mapping_version;
+        self.raw_pages = report.raw_pages;
+        self.font_programs = report.font_programs;
+        self.font_code_evidence = report.font_code_evidence;
+        self.normalization_warnings = report.warnings;
+        self
+    }
+
+    pub fn is_normalization_current(&self) -> bool {
+        self.text_normalization_version == TEXT_NORMALIZATION_VERSION
+            && self.font_mapping_version == FONT_MAPPING_CORPUS_VERSION
     }
 
     pub fn summary(&self) -> LayoutSummary {
@@ -212,6 +247,10 @@ impl SourceLayout {
             .collect::<Vec<_>>();
         LayoutSummary {
             schema_version: self.schema_version,
+            text_normalization_version: self.text_normalization_version,
+            font_mapping_version: self.font_mapping_version,
+            font_programs: self.font_programs.clone(),
+            font_code_evidence: self.font_code_evidence.clone(),
             pages_with_blocks: pages.iter().filter(|page| page.blocks > 0).count(),
             blocks: pages.iter().map(|page| page.blocks).sum(),
             headings: pages.iter().map(|page| page.headings).sum(),
@@ -234,10 +273,22 @@ impl SourceLayout {
 
     pub fn read_json(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|error| io(path, error))?;
-        serde_json::from_slice(&bytes).map_err(|error| Error::Parse {
+        let layout: Self = serde_json::from_slice(&bytes).map_err(|error| Error::Parse {
             path: path.to_path_buf(),
             message: error.to_string(),
-        })
+        })?;
+        if layout.schema_version != LAYOUT_SCHEMA_VERSION || !layout.is_normalization_current() {
+            return Err(Error::Parse {
+                path: path.to_path_buf(),
+                message: format!(
+                    "stale layout artifact: schema {}, text normalization {}, font mapping {}; regenerate with current parser",
+                    layout.schema_version,
+                    layout.text_normalization_version,
+                    layout.font_mapping_version
+                ),
+            });
+        }
+        Ok(layout)
     }
 }
 
@@ -256,6 +307,8 @@ pub fn write_layouts(layouts: &[SourceLayout], dir: &Path) -> Result<Vec<std::pa
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlockView {
     pub schema_version: u32,
+    pub text_normalization_version: u32,
+    pub font_mapping_version: u32,
     pub source: String,
     pub page_count: usize,
     pub pages: Vec<PageLayout>,
@@ -267,6 +320,14 @@ pub struct BlockView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayoutSummary {
     pub schema_version: u32,
+    #[serde(default)]
+    pub text_normalization_version: u32,
+    #[serde(default)]
+    pub font_mapping_version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_programs: Vec<FontProgramRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_code_evidence: Vec<FontCodeEvidence>,
     pub pages_with_blocks: usize,
     pub blocks: usize,
     pub headings: usize,
@@ -368,6 +429,8 @@ pub fn read_block_view(
     }
     Ok(BlockView {
         schema_version: layout.schema_version,
+        text_normalization_version: layout.text_normalization_version,
+        font_mapping_version: layout.font_mapping_version,
         source: layout.source,
         page_count: layout.page_count,
         pages: selected,
@@ -511,5 +574,18 @@ mod tests {
         let read = SourceLayout::read_json(&path).expect("read");
         let _ = std::fs::remove_file(path);
         assert_eq!(read, layout);
+    }
+
+    #[test]
+    fn rejects_layout_artifacts_from_before_text_normalization() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("SRC.json");
+        std::fs::write(
+            &path,
+            r#"{"schema_version":1,"source":"SRC","page_count":0,"pages":[]}"#,
+        )
+        .expect("write old layout");
+        let error = SourceLayout::read_json(&path).expect_err("stale layout");
+        assert!(error.to_string().contains("stale layout artifact"));
     }
 }

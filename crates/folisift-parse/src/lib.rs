@@ -7,6 +7,7 @@ pub mod audit;
 pub mod brief;
 pub mod coverage;
 pub mod error;
+pub mod font_program;
 pub mod graph;
 pub mod guide_plan;
 pub mod heading;
@@ -26,6 +27,7 @@ pub mod source_cache;
 pub mod source_read;
 pub mod table;
 pub mod text;
+pub mod text_normalize;
 pub mod visual;
 pub mod visual_assets;
 pub mod visual_audit;
@@ -50,6 +52,9 @@ pub use coverage::{
     CoverageReport, DEFAULT_THRESHOLD, MIN_SECTION_CHARS, check_coverage, guide_body_chars,
 };
 pub use error::{Error, Result};
+pub use font_program::{
+    FontCodeEvidence, FontProgramRecord, NormalizationReport, RawPageText, parse_with_font_programs,
+};
 pub use graph::{DocumentGraph, GRAPH_SCHEMA_VERSION, GraphEdge, GraphNode};
 pub use hint::{
     CoverageHint, coverage_hints, coverage_hints_with_manifest, heading_has_range,
@@ -91,6 +96,9 @@ pub use source_read::{
 };
 pub use table::{BBox, ExtractedTable, extract_tables};
 pub use text::LOW_TEXT_THRESHOLD;
+pub use text_normalize::{
+    FONT_MAPPING_CORPUS_VERSION, FontCodeResolution, GlyphIdentity, TEXT_NORMALIZATION_VERSION,
+};
 pub use visual::{VisualPage, VisualReport, compare_pdfs};
 pub use visual_assets::{CropAsset, NativeAsset, crop_from_bbox, extract_native, render_crop};
 pub use visual_audit::{

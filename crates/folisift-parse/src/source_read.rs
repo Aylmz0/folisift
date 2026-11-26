@@ -31,6 +31,8 @@ pub struct ReadSourceResult {
     /// Character offset to resume a page that exceeded `max_chars`.
     pub next_offset: Option<usize>,
     pub cache_hit: bool,
+    pub text_normalization_version: u32,
+    pub font_mapping_version: u32,
     pub hint: Option<String>,
 }
 
@@ -57,6 +59,8 @@ pub struct SearchSourceResult {
     pub low_text_truncated: bool,
     pub truncated: bool,
     pub cache_hit: bool,
+    pub text_normalization_version: u32,
+    pub font_mapping_version: u32,
     pub hint: Option<String>,
 }
 
@@ -188,6 +192,8 @@ pub fn read_from_source_at(
         next_pages,
         next_offset,
         cache_hit: source.cache_hit,
+        text_normalization_version: source.text_normalization_version,
+        font_mapping_version: source.font_mapping_version,
         hint,
     })
 }
@@ -290,6 +296,8 @@ pub fn search_from_source(
         low_text_truncated,
         truncated,
         cache_hit: source.cache_hit,
+        text_normalization_version: source.text_normalization_version,
+        font_mapping_version: source.font_mapping_version,
         hint,
     })
 }
@@ -385,6 +393,12 @@ mod tests {
                     text: "TIOBE indeksi Java".to_string(),
                 },
             ],
+            text_normalization_version: crate::text_normalize::TEXT_NORMALIZATION_VERSION,
+            font_mapping_version: crate::text_normalize::FONT_MAPPING_CORPUS_VERSION,
+            raw_pages: vec![],
+            font_programs: vec![],
+            font_code_evidence: vec![],
+            normalization_warnings: vec![],
             cache_path: "source.txt".into(),
             cache_hit: true,
         }

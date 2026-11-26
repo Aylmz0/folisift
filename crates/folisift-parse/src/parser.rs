@@ -8,6 +8,7 @@ use liteparse::{LiteParse, LiteParseConfig};
 use regex::Regex;
 
 use crate::error::{Error, Result};
+use crate::font_program::{NormalizationReport, parse_with_font_programs};
 use crate::heading::{normalize_heading, recover_inline_headings};
 use crate::inventory::{CanonicalSection, Heading, Inventory, PageRow, SourceInventory};
 use crate::layout::{LayoutBlock, LayoutBlockKind, PageLayout, Rect, SourceLayout};
@@ -22,6 +23,7 @@ use crate::text::{
 pub struct AnalyzedSource {
     pub inventory: SourceInventory,
     pub layout: Option<SourceLayout>,
+    pub normalization: NormalizationReport,
 }
 
 /// The combined result of analyzing several sources.
@@ -47,6 +49,7 @@ impl LiteparseParser {
             ocr_enabled: false,
             output_format: OutputFormat::Json,
             extract_blocks: true,
+            extract_text_metadata: true,
             quiet: true,
             max_pages: 10_000,
             ..Default::default()
@@ -59,17 +62,9 @@ impl SourceParser for LiteparseParser {
     async fn analyze(&self, path: &Path, low_text_threshold: usize) -> Result<AnalyzedSource> {
         pdfium::init(None)?;
 
-        let path_text = path.to_str().ok_or_else(|| Error::Parse {
-            path: path.to_path_buf(),
-            message: "source path is not valid UTF-8".to_string(),
-        })?;
-        let result = Self::engine()
-            .parse(path_text)
-            .await
-            .map_err(|error| Error::Parse {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            })?;
+        let parsed = parse_with_font_programs(&Self::engine(), path)?;
+        let result = parsed.result;
+        let normalization = parsed.report;
         if result.pages.is_empty() {
             return Err(Error::NoPages {
                 path: path.to_path_buf(),
@@ -212,8 +207,10 @@ impl SourceParser for LiteparseParser {
         let source_digest = std::fs::read(&path)
             .ok()
             .map(|bytes| blake3::hash(&bytes).to_hex().to_string());
-        let layout = layout_enabled
-            .then(|| SourceLayout::new(source_id.clone(), result.pages.len(), layout_pages));
+        let layout = layout_enabled.then(|| {
+            SourceLayout::new(source_id.clone(), result.pages.len(), layout_pages)
+                .with_normalization(normalization.clone())
+        });
 
         Ok(AnalyzedSource {
             inventory: SourceInventory {
@@ -232,6 +229,7 @@ impl SourceParser for LiteparseParser {
                 page_map,
             },
             layout,
+            normalization,
         })
     }
 }
@@ -478,6 +476,11 @@ pub fn parse_page_list(value: &str) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn analysis_engine_requests_raw_character_metadata() {
+        assert!(LiteparseParser::engine().config().extract_text_metadata);
+    }
 
     #[tokio::test]
     async fn parses_layout_blocks_headings_and_tables() {

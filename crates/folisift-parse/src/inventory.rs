@@ -2,11 +2,12 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use chrono::{SecondsFormat, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 
 use crate::error::{Result, io};
+use crate::text_normalize::{FONT_MAPPING_CORPUS_VERSION, TEXT_NORMALIZATION_VERSION};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Inventory {
     pub generated_at: String,
     pub low_text_threshold: usize,
@@ -89,11 +90,49 @@ pub struct Totals {
     pub low_text_pages: usize,
 }
 
+impl Serialize for Inventory {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("Inventory", 6)?;
+        state.serialize_field("generated_at", &self.generated_at)?;
+        state.serialize_field("low_text_threshold", &self.low_text_threshold)?;
+        state.serialize_field("sources", &self.sources)?;
+        state.serialize_field("totals", &self.totals)?;
+        let text_version = self
+            .sources
+            .iter()
+            .find_map(|source| source.layout.as_ref())
+            .map_or(0, |layout| layout.text_normalization_version);
+        let mapping_version = self
+            .sources
+            .iter()
+            .find_map(|source| source.layout.as_ref())
+            .map_or(0, |layout| layout.font_mapping_version);
+        state.serialize_field("text_normalization_version", &text_version)?;
+        state.serialize_field("font_mapping_version", &mapping_version)?;
+        state.end()
+    }
+}
+
 impl Inventory {
+    /// True when the inventory was produced by the current normalization and
+    /// reviewed mapping corpus. Missing layout/version fields mean old artifact.
+    pub fn is_normalization_current(&self) -> bool {
+        !self.sources.is_empty()
+            && self.sources.iter().all(|source| {
+                source.layout.as_ref().is_some_and(|layout| {
+                    layout.text_normalization_version == TEXT_NORMALIZATION_VERSION
+                        && layout.font_mapping_version == FONT_MAPPING_CORPUS_VERSION
+                })
+            })
+    }
+
     /// True when every source file still matches the digest recorded at analysis
-    /// time. Old inventories without digests are treated as stale.
+    /// time. Old inventories without digests or normalization versions are stale.
     pub fn matches_sources(&self, paths: &[PathBuf]) -> bool {
-        if self.sources.len() != paths.len() {
+        if !self.is_normalization_current() || self.sources.len() != paths.len() {
             return false;
         }
         self.sources.iter().all(|source| {
@@ -382,6 +421,46 @@ mod tests {
         assert!(markdown.contains("| PD0.pdf | 2 | 20 | 1 |"));
         assert!(markdown.contains("| 2 | 0.1 Giriş |"));
     }
+    #[test]
+    fn serializes_and_requires_current_text_normalization_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_path = dir.path().join("PD0.pdf");
+        let bytes = b"not a parsed PDF; digest matching only";
+        std::fs::write(&source_path, bytes).expect("write source");
+        let digest = blake3::hash(bytes).to_hex().to_string();
+        let layout = crate::layout::SourceLayout::new("PD0", 1, vec![]).summary();
+        let inventory = Inventory::new(
+            120,
+            vec![SourceInventory {
+                path: source_path.display().to_string(),
+                filename: "PD0.pdf".to_string(),
+                title: String::new(),
+                pages: 1,
+                chars: 0,
+                words: 0,
+                low_text_threshold: 120,
+                source_digest: Some(digest),
+                low_text_pages: vec![],
+                headings: vec![],
+                layout: Some(layout),
+                sections: vec![],
+                page_map: vec![],
+            }],
+        );
+        assert!(inventory.matches_sources(std::slice::from_ref(&source_path)));
+        let json = serde_json::to_value(&inventory).expect("json");
+        assert_eq!(
+            json["text_normalization_version"],
+            serde_json::json!(TEXT_NORMALIZATION_VERSION)
+        );
+
+        let mut old = json;
+        old["text_normalization_version"] = serde_json::json!(0);
+        old["sources"][0]["layout"]["text_normalization_version"] = serde_json::json!(0);
+        let old: Inventory = serde_json::from_value(old).expect("old inventory");
+        assert!(!old.matches_sources(std::slice::from_ref(&source_path)));
+    }
+
     #[test]
     fn review_flags_toc_sections_missing_from_the_body() {
         let inventory = Inventory::new(
