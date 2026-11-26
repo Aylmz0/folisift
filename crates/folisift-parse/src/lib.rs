@@ -33,6 +33,7 @@ pub mod visual_assets;
 pub mod visual_audit;
 pub mod visual_candidates;
 pub mod visual_classify;
+pub mod visual_plan;
 pub mod visual_quality;
 pub mod visual_score;
 pub mod visual_workflow;
@@ -103,7 +104,7 @@ pub use visual::{VisualPage, VisualReport, compare_pdfs};
 pub use visual_assets::{CropAsset, NativeAsset, crop_from_bbox, extract_native, render_crop};
 pub use visual_audit::{
     CandidateReview, DECISIONS as VISUAL_DECISIONS, LEGACY_VISUAL_AUDIT_SCHEMA_VERSION,
-    VISUAL_AUDIT_SCHEMA_VERSION, VisualAudit, VisualAuditLoad, VisualAuditMigration,
+    ReviewUpdate, VISUAL_AUDIT_SCHEMA_VERSION, VisualAudit, VisualAuditLoad, VisualAuditMigration,
     VisualAuditWriteReport, VisualEntry, VisualReport as GuideVisualReport,
 };
 pub use visual_candidates::{
@@ -112,6 +113,13 @@ pub use visual_candidates::{
     CandidateReport, CandidateSource, CandidateStorage, CandidateStoreSnapshot,
     CandidateWriteReport, SCORER_VERSION as VISUAL_SCORER_VERSION, VisualCandidate,
     candidate_manifest_filename, collect_candidates,
+};
+pub use visual_plan::{
+    ApplyOutcome as VisualApplyOutcome, DEFAULT_MIN_SCORE as VISUAL_DEFAULT_MIN_SCORE,
+    ReviewOutcome as VisualReviewOutcome, SEED_CANDIDATE_SCOPE, SEED_ORIGIN, SEED_PAGE_SCOPE,
+    VisualPlan, apply_seed, build_plan as build_visual_plan, page_key as visual_page_key,
+    plan_report as visual_plan_report, review_candidates as review_visual_candidates,
+    seed_audit as visual_seed_audit, suggested_decision as visual_suggested_decision,
 };
 pub use visual_quality::QualityReport;
 pub use visual_workflow::{

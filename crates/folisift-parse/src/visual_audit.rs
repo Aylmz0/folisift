@@ -145,6 +145,19 @@ pub struct CandidateReview {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// An explicit human decision for one candidate review. Provenance is always
+/// supplied by the caller; seed drafts never carry a reviewer identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewUpdate {
+    pub source: String,
+    pub page: usize,
+    pub candidate_id: String,
+    pub decision: String,
+    pub reason: String,
+    pub reviewed_by: String,
+    pub reviewed_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VisualAuditMigration {
     pub from_schema: u32,
@@ -877,6 +890,116 @@ impl VisualAudit {
         Self::save_locked(path, &audit, migration, original_bytes.as_deref())
     }
 
+    /// Atomically merge validated seed drafts under one guide lock. Human
+    /// reviewed entries and candidate reviews are never overwritten by a seed.
+    pub fn merge_drafts(
+        path: &Path,
+        entries: &[VisualEntry],
+        reviews: &[CandidateReview],
+    ) -> Result<VisualAuditWriteReport> {
+        let guide_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let _lock =
+            ArtifactLock::guide(guide_dir).map_err(|error| audit_artifact_error(path, error))?;
+        let loaded = if path.exists() {
+            Some(Self::load_with_migration(path)?)
+        } else {
+            None
+        };
+        let original_bytes = if loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.migration.is_some())
+        {
+            Some(std::fs::read(path).map_err(|error| io(path, error))?)
+        } else {
+            None
+        };
+        let migration = loaded.as_ref().and_then(|loaded| loaded.migration.clone());
+        let mut audit = loaded.map(|loaded| loaded.audit).unwrap_or_else(|| Self {
+            schema_version: VISUAL_AUDIT_SCHEMA_VERSION,
+            source_pages: Vec::new(),
+            candidate_reviews: Vec::new(),
+        });
+        for mut entry in entries.iter().cloned() {
+            normalize_entry_provenance(&mut entry);
+            let key = (entry.source.clone(), entry.page, entry.candidate_id.clone());
+            match audit.source_pages.iter_mut().find(|existing| {
+                (
+                    existing.source.clone(),
+                    existing.page,
+                    existing.candidate_id.clone(),
+                ) == key
+            }) {
+                Some(existing) if !existing.reviewed() => *existing = entry,
+                Some(_) => {}
+                None => audit.source_pages.push(entry),
+            }
+        }
+        for review in reviews {
+            let key = (
+                review.source.clone(),
+                review.page,
+                review.candidate_id.clone(),
+            );
+            match audit.candidate_reviews.iter_mut().find(|existing| {
+                (
+                    existing.source.clone(),
+                    existing.page,
+                    existing.candidate_id.clone(),
+                ) == key
+            }) {
+                Some(existing) if !existing.reviewed => *existing = review.clone(),
+                Some(_) => {}
+                None => audit.candidate_reviews.push(review.clone()),
+            }
+        }
+        audit.normalize_provenance();
+        audit.sort();
+        Self::save_locked(path, &audit, migration, original_bytes.as_deref())
+    }
+
+    /// Apply explicit human reviews under one guide lock. Only pending or
+    /// seed-origin candidate reviews are updated; an already reviewed decision
+    /// needs an explicit new review rather than a silent overwrite.
+    pub fn apply_reviews(path: &Path, updates: &[ReviewUpdate]) -> Result<usize> {
+        let guide_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let _lock =
+            ArtifactLock::guide(guide_dir).map_err(|error| audit_artifact_error(path, error))?;
+        if !path.is_file() {
+            return Err(Error::Parse {
+                path: path.to_path_buf(),
+                message: "visual audit missing; seed and apply it before review".to_string(),
+            });
+        }
+        let loaded = Self::load_with_migration(path)?;
+        let original_bytes = if loaded.migration.is_some() {
+            Some(std::fs::read(path).map_err(|error| io(path, error))?)
+        } else {
+            None
+        };
+        let migration = loaded.migration.clone();
+        let mut audit = loaded.audit;
+        let mut applied = 0usize;
+        for update in updates {
+            if let Some(review) = audit.candidate_reviews.iter_mut().find(|review| {
+                review.source == update.source
+                    && review.page == update.page
+                    && review.candidate_id == update.candidate_id
+            }) {
+                review.decision = Some(update.decision.clone());
+                review.reason = update.reason.clone();
+                review.reviewed = true;
+                review.review_status = "reviewed".to_string();
+                review.reviewed_by = Some(update.reviewed_by.clone());
+                review.reviewed_at = Some(update.reviewed_at.clone());
+                applied += 1;
+            }
+        }
+        audit.normalize_provenance();
+        audit.sort();
+        Self::save_locked(path, &audit, migration, original_bytes.as_deref())?;
+        Ok(applied)
+    }
+
     fn save_locked(
         path: &Path,
         audit: &Self,
@@ -1007,7 +1130,7 @@ fn validate_provenance(
     if !origin.is_some_and(|origin| {
         matches!(
             origin,
-            "legacy" | "manual" | "candidate" | "low-text" | "layout"
+            "legacy" | "manual" | "candidate" | "low-text" | "layout" | "seed"
         )
     }) {
         unresolved.push(format!("{key}: missing or unknown provenance origin"));
@@ -1205,18 +1328,20 @@ fn label_only_regex() -> &'static Regex {
     })
 }
 
-/// Asset paths must resolve inside the guide and point to an existing file.
-/// `canonicalize` also rejects symlink escapes; a lexical `..` check is not
-/// enough for a workspace boundary.
+/// Expected visual evidence shared by the gate and the seed workflow.
+///
+/// `pages` are source-qualified `source:page` pairs that carry figure/table
+/// evidence; expected low-text pages are added by the caller. `candidates`
+/// lists core/table candidate ids that each need a candidate review.
 #[derive(Debug, Clone)]
-struct FigureGate {
-    pages: Vec<(String, usize)>,
-    candidates: Vec<(String, usize, String)>,
-    basis: &'static str,
-    manifest: Option<String>,
-    stale: Option<String>,
-    index_warning: Option<String>,
-    error: Option<String>,
+pub(crate) struct FigureGate {
+    pub(crate) pages: Vec<(String, usize)>,
+    pub(crate) candidates: Vec<(String, usize, String)>,
+    pub(crate) basis: &'static str,
+    pub(crate) manifest: Option<String>,
+    pub(crate) stale: Option<String>,
+    pub(crate) index_warning: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 impl FigureGate {
@@ -1233,7 +1358,7 @@ impl FigureGate {
     }
 }
 
-fn figure_gate(
+pub(crate) fn figure_gate(
     guide_dir: &Path,
     inventory: &Inventory,
     intentional_pages: &[usize],
@@ -1314,7 +1439,7 @@ fn figure_gate(
     let mut candidates = Vec::new();
     for source in &manifest.sources {
         for candidate in &source.candidates {
-            if candidate.score < min_score {
+            if candidate.score < min_score || intentional_pages.contains(&candidate.page) {
                 continue;
             }
             let decorative = matches!(
@@ -1341,7 +1466,10 @@ fn figure_gate(
     }
 }
 
-fn manifest_stale_reason(manifest: &CandidateManifest, inventory: &Inventory) -> Option<String> {
+pub(crate) fn manifest_stale_reason(
+    manifest: &CandidateManifest,
+    inventory: &Inventory,
+) -> Option<String> {
     if manifest.schema_version != CANDIDATE_MANIFEST_SCHEMA_VERSION {
         return Some(format!(
             "candidate manifest schema {} is stale; expected {CANDIDATE_MANIFEST_SCHEMA_VERSION}",
@@ -1431,6 +1559,9 @@ fn raw_figure_pages(
     pages
 }
 
+/// Asset paths must resolve inside the guide and point to an existing file.
+/// `canonicalize` also rejects symlink escapes; a lexical `..` check is not
+/// enough for a workspace boundary.
 fn safe_asset_path(guide_dir: &Path, asset: &str) -> bool {
     let path = PathBuf::from(asset);
     if path.is_absolute()
