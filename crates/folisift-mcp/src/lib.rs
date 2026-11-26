@@ -3491,25 +3491,42 @@ impl FolisiftServer {
                     "guide-plan review rejected: insufficient or unprovenanced evidence",
                 ));
             }
+            let inventory_digest = inventory_digest(&inventory);
+            let content_digest = blake3::hash(markdown.as_bytes()).to_hex().to_string();
             let config_bytes =
                 std::fs::read(guide.dir.join("config.json")).map_err(|error| error.to_string())?;
             let config_digest = blake3::hash(&config_bytes).to_hex().to_string();
+            let path = self
+                .workspace
+                .resolve_write(guide.dir.join("data/guide-plan.review.json"))
+                .map_err(|error| error.to_string())?;
+            if let Ok(existing_text) = std::fs::read_to_string(&path)
+                && let Ok(existing) = serde_json::from_str::<Value>(&existing_text)
+                && (existing["inventory_digest"].as_str() != Some(inventory_digest.as_str())
+                    || existing["content_digest"].as_str() != Some(content_digest.as_str())
+                    || existing["config_digest"].as_str() != Some(config_digest.as_str()))
+            {
+                return Ok(tool_result(
+                    json!({
+                        "action": "review",
+                        "code": "STALE_REVIEW",
+                        "next": "regenerate guide-plan and review again",
+                    }),
+                    "guide-plan review is stale",
+                ));
+            }
             let review = json!({
                 "schema_version": 1,
                 "guide": guide.slug,
                 "heading": selected_heading,
-                "inventory_digest": inventory_digest(&inventory),
-                "content_digest": blake3::hash(markdown.as_bytes()).to_hex().to_string(),
+                "inventory_digest": inventory_digest,
+                "content_digest": content_digest,
                 "config_digest": config_digest,
                 "selected": candidates.iter().find(|item| item["id"].as_str() == Some(candidate.as_str())),
                 "reason": reason,
                 "reviewer": reviewer,
                 "reviewed_at": reviewed_at,
             });
-            let path = self
-                .workspace
-                .resolve_write(guide.dir.join("data/guide-plan.review.json"))
-                .map_err(|error| error.to_string())?;
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
             }

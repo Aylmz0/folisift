@@ -15,6 +15,22 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
+BEHAVIORAL = {
+    "A-V6-01": ("folisift-parse", "guide_plan::tests"),
+    "A-V6-03": ("folisift-parse", "ocr::tests"),
+    "A-V6-06": ("folisift-parse", "visual_candidates::tests"),
+    "A-V6-07": ("folisift-build", "restyle::tests"),
+    "A-V6-08": ("folisift-render", "diagram::tests"),
+    "A-V6-09": ("folisift-parse", "audit::tests::missing_glyph"),
+    "A-V6-13": ("folisift-links", "topics::tests"),
+    "A-V6-14": ("folisift-links", "section::tests"),
+    "A-V6-15": ("folisift-mcp", "citation"),
+    "A-V6-16": ("folisift-render", "table"),
+    "A-V6-17": ("folisift-parse", "guide_plan::tests"),
+    "A-V6-18": ("folisift-render", "markdown::tests::rejects_stray_closing_directive"),
+    "A-V6-19": ("folisift-build", "gates::tests"),
+}
+
 PORTABLE = {
     "A-V6-01": "guide plan and source scope contracts",
     "A-V6-03": "local OCR sidecar contract",
@@ -61,6 +77,30 @@ def run(cmd: list[str]) -> tuple[bool, str]:
         return True, "pass"
     lines = (result.stdout + result.stderr).strip().splitlines()
     return False, lines[-1] if lines else f"exit {result.returncode}"
+
+
+def run_test(crate: str, filter: str) -> tuple[bool, str]:
+    try:
+        result = subprocess.run(
+            ["cargo", "test", "-p", crate, filter],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            timeout=1800,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, str(error)
+    if result.returncode != 0:
+        lines = (result.stdout + result.stderr).strip().splitlines()
+        return False, lines[-1] if lines else f"exit {result.returncode}"
+    count = 0
+    for line in result.stdout.splitlines():
+        if line.startswith("running "):
+            count = int(line.split()[1])
+            break
+    if count == 0:
+        return False, "test filter matched no tests"
+    return True, f"{count} test(s)"
 
 
 def checks() -> dict[str, tuple[str, str]]:
@@ -191,6 +231,15 @@ def main() -> int:
                 "detail": "FOLISIFT_V6_WORKSPACE is not set" if not staging else "maintainer staging gate",
             }
         )
+    for row in rows:
+        if row["id"] in BEHAVIORAL:
+            crate, test_filter = BEHAVIORAL[row["id"]]
+            ok, detail = run_test(crate, test_filter)
+            row["behavioral"] = {
+                "command": f"cargo test -p {crate} {test_filter}",
+                "status": "PASS" if ok else "FAIL",
+                "detail": detail,
+            }
     command_checks = cargo_checks()
     tracked = subprocess.run(
         ["git", "ls-files", "sources/*.pdf"],
@@ -207,6 +256,11 @@ def main() -> int:
         "sources_tracked": source_violation,
         "passed": (
             all(row["status"] == "PASS" for row in rows if row["scope"] == "portable")
+            and all(
+                row["behavioral"]["status"] == "PASS"
+                for row in rows
+                if "behavioral" in row
+            )
             and not source_violation
             and all(check["status"] == "PASS" for check in command_checks)
         ),

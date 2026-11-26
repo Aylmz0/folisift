@@ -57,6 +57,9 @@ def backup(root: Path, guide: str, output: Path) -> None:
     if output.resolve().is_relative_to(guide_dir.resolve()):
         raise ValueError("backup output must be outside the guide directory")
     files: list[Path] = [path for path in guide_dir.rglob("*") if path.is_file()]
+    for cache_root in (root / "data/cache", root / "data/blocks"):
+        if cache_root.is_dir():
+            files.extend(path for path in cache_root.rglob("*") if path.is_file())
     config_path = guide_dir / "config.json"
     if config_path.is_file():
         config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -103,10 +106,14 @@ def restore(root: Path, guide: str, source: Path) -> None:
     try:
         for record in records:
             relative = safe_relative(record["path"])
-            if relative.parts[:2] != ("guides", guide) and not (
-                relative.parts[0] == "output"
-            ):
-                raise ValueError(f"backup path escapes guide/output: {relative}")
+            allowed_prefix = (
+                relative.parts[:2] == ("guides", guide)
+                or relative.parts[:1] == ("output",)
+                or relative.parts[:2] == ("data", "cache")
+                or relative.parts[:2] == ("data", "blocks")
+            )
+            if not allowed_prefix:
+                raise ValueError(f"backup path escapes guide/output/cache: {relative}")
             original = source / "snapshot" / relative
             if not original.is_file() or digest(original) != record["sha256"]:
                 raise ValueError(f"backup hash mismatch: {relative}")

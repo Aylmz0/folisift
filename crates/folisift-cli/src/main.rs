@@ -1855,22 +1855,38 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 {
                     return Err("guide-plan review needs a real candidate, reason, reviewer and reviewed-at".into());
                 }
+                let inventory_digest = folisift_links::inventory_digest(&inventory);
+                let content_digest = folisift_render::content_hash(&markdown);
+                let config_digest = folisift_render::content_hash(&std::fs::read_to_string(
+                    guide.dir.join("config.json"),
+                )?);
+                let review_path =
+                    workspace.resolve_write(guide.dir.join("data/guide-plan.review.json"))?;
+                if let Ok(existing_text) = std::fs::read_to_string(&review_path)
+                    && let Ok(existing) = serde_json::from_str::<Value>(&existing_text)
+                    && (existing["inventory_digest"].as_str() != Some(inventory_digest.as_str())
+                        || existing["content_digest"].as_str() != Some(content_digest.as_str())
+                        || existing["config_digest"].as_str() != Some(config_digest.as_str()))
+                {
+                    return Err(format!(
+                        "guide-plan review is stale; regenerate the plan and review again: {}",
+                        review_path.display()
+                    )
+                    .into());
+                }
                 let review = json!({
                     "schema_version": 1,
                     "guide": guide.slug,
                     "heading": heading,
-                    "inventory_digest": folisift_links::inventory_digest(&inventory),
-                    "content_digest": folisift_render::content_hash(&markdown),
-                    "config_digest": folisift_render::content_hash(
-                        &std::fs::read_to_string(guide.dir.join("config.json"))?,
-                    ),
+                    "inventory_digest": inventory_digest,
+                    "content_digest": content_digest,
+                    "config_digest": config_digest,
                     "selected": candidates.iter().find(|item| item["id"].as_str() == Some(selected.as_str())),
                     "reason": reason,
                     "reviewer": reviewer,
                     "reviewed_at": reviewed_at,
                 });
-                let path =
-                    workspace.resolve_write(guide.dir.join("data/guide-plan.review.json"))?;
+                let path = review_path;
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
