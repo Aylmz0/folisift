@@ -73,9 +73,22 @@ fn library_name() -> &'static str {
 
 /// Directory containing the loaded PDFium sidecar, if known.
 pub fn sidecar_path() -> Option<std::path::PathBuf> {
+    let from_dir = |dir: PathBuf| {
+        let candidate = dir.join(library_name());
+        candidate.is_file().then_some(dir)
+    };
     std::env::var_os("PDFIUM_LIB_PATH")
         .map(PathBuf::from)
+        .and_then(from_dir)
         .or_else(executable_dir)
+        .or_else(|| {
+            std::env::var_os("HOME").and_then(|home| {
+                let root = PathBuf::from(home);
+                from_dir(root.join(".local/lib/folisift")).or_else(|| {
+                    from_dir(root.join(".cache/pdfium-rs/chromium_8058/pdfium-linux-x64/lib"))
+                })
+            })
+        })
 }
 
 /// Read the PDF `/Info` title without going through the full parser.

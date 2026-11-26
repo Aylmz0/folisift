@@ -1002,24 +1002,58 @@ pub fn audit_config_for(workspace: &Workspace, style: &StyleProfile) -> Result<A
     Ok(AuditConfig::from_tokens(&loaded.tokens))
 }
 
-pub fn expected_h1_titles(markdown: &str) -> Vec<String> {
-    markdown
-        .lines()
-        .filter_map(|line| line.strip_prefix("# "))
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .map(ToString::to_string)
-        .collect()
+fn directive_title(line: &str, key: &str) -> Option<String> {
+    let value = format!("{key}=\"");
+    let start = line.find(&value)? + value.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    let title = rest[..end].trim();
+    (!title.is_empty()).then(|| title.to_string())
 }
 
-/// Eligible TOC entries: level-1 and level-2 headings from the render plan.
+pub fn expected_h1_titles(markdown: &str) -> Vec<String> {
+    let mut titles = Vec::new();
+    let mut in_fence = false;
+    let mut first_chapter_seen = false;
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if line.trim_start().starts_with("::: chapter") {
+            first_chapter_seen = true;
+            if let Some(title) = directive_title(line, "title") {
+                titles.push(title);
+            }
+            continue;
+        }
+        if first_chapter_seen {
+            continue;
+        }
+        for prefix in ["# ", "## ", "### "] {
+            if let Some(title) = line.strip_prefix(prefix) {
+                let title = title.trim();
+                if !title.is_empty() {
+                    titles.push(title.to_string());
+                }
+                break;
+            }
+        }
+    }
+    titles.sort();
+    titles.dedup();
+    titles
+}
+
+/// Eligible TOC entries are chapter `toc` labels from the render plan.
 pub fn expected_toc_titles(markdown: &str) -> Vec<String> {
     markdown
         .lines()
-        .filter_map(|line| line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")))
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .map(ToString::to_string)
+        .filter(|line| line.trim_start().starts_with("::: chapter"))
+        .filter_map(|line| directive_title(line, "toc").or_else(|| directive_title(line, "title")))
         .collect()
 }
 
@@ -1237,6 +1271,19 @@ impl Drop for StagedPdf {
 mod tests {
     use super::{attribute_sections, count_files, fail_with_draft};
     use crate::gates::{GateReport, GateResult, GateStatus};
+
+    #[test]
+    fn chapter_directives_define_expected_bookmarks_and_toc() {
+        let markdown = "::: chapter title=\"Hazırlık\" toc=\"Bölüm 0 — Hazırlık\"\nbody\n::: chapter title=\"Giriş\"\n";
+        assert_eq!(
+            crate::expected_h1_titles(markdown),
+            vec!["Giriş".to_string(), "Hazırlık".to_string()]
+        );
+        assert_eq!(
+            crate::expected_toc_titles(markdown),
+            vec!["Bölüm 0 — Hazırlık".to_string(), "Giriş".to_string()]
+        );
+    }
 
     #[test]
     fn failed_check_keeps_official_pdf_and_emits_draft() {

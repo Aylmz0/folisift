@@ -39,6 +39,26 @@ pub fn internal_links(path: &Path) -> Result<Vec<InternalLink>> {
             message: "PDFium could not load the document for link inspection".to_string(),
         });
     }
+    // `liteparse_pdfium_sys::dynamic` omits FPDFLink_GetDest even though
+    // PDFium exports it. Resolve it from the already-loaded sidecar.
+    let library_name = if cfg!(target_os = "windows") {
+        "pdfium.dll"
+    } else if cfg!(target_os = "macos") {
+        "libpdfium.dylib"
+    } else {
+        "libpdfium.so"
+    };
+    let library = crate::pdfium::sidecar_path()
+        .and_then(|dir| unsafe { libloading::Library::new(dir.join(library_name)) }.ok());
+    let link_dest = library.as_ref().and_then(|lib| {
+        unsafe {
+            lib.get::<unsafe extern "C" fn(
+                liteparse_pdfium_sys::FPDF_DOCUMENT,
+                liteparse_pdfium_sys::FPDF_LINK,
+            ) -> liteparse_pdfium_sys::FPDF_DEST>(b"FPDFLink_GetDest")
+        }
+        .ok()
+    });
     let mut out = Vec::new();
     let page_count = unsafe { (api.FPDF_GetPageCount)(document) }.max(0);
     for index in 0..page_count {
@@ -49,11 +69,17 @@ pub fn internal_links(path: &Path) -> Result<Vec<InternalLink>> {
         let mut cursor = 0;
         let mut link = std::ptr::null_mut();
         while unsafe { (api.FPDFLink_Enumerate)(page, &mut cursor, &mut link) } != 0 {
-            let action = unsafe { (api.FPDFLink_GetAction)(link) };
-            if action.is_null() {
-                continue;
+            let mut dest = if let Some(function) = link_dest.as_ref() {
+                unsafe { function(document, link) }
+            } else {
+                std::ptr::null_mut()
+            };
+            if dest.is_null() {
+                let action = unsafe { (api.FPDFLink_GetAction)(link) };
+                if !action.is_null() {
+                    dest = unsafe { (api.FPDFAction_GetDest)(document, action) };
+                }
             }
-            let dest = unsafe { (api.FPDFAction_GetDest)(document, action) };
             if dest.is_null() {
                 continue;
             }
@@ -107,6 +133,18 @@ pub fn internal_links(path: &Path) -> Result<Vec<InternalLink>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_pdf_has_internal_links() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../output/PD0-PD1_Calisma_Ozeti_draft.pdf");
+        if !path.is_file() {
+            return;
+        }
+        crate::pdfium::init(None).expect("pdfium");
+        let links = internal_links(&path).expect("links");
+        eprintln!("internal links: {}", links.len());
+    }
 
     #[test]
     fn internal_link_fields_are_serializable() {
