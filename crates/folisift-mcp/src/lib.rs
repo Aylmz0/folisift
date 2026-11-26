@@ -5067,7 +5067,7 @@ impl ServerHandler for FolisiftServer {
                         "source": 15,
                         "authoring": 11,
                         "review": 10,
-                        "fast": 13,
+                        "fast": 14,
                         "deep": 15,
                     },
                     "max_active_tools": 15,

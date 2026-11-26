@@ -409,3 +409,85 @@ fn mcp_core_profile_lists_ten_tools() {
     child.kill().expect("kill");
     child.wait().expect("wait");
 }
+
+fn profile_tools(profile: &str) -> Vec<String> {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(root.path().join("guides")).expect("guides");
+    std::fs::create_dir_all(root.path().join("sources")).expect("sources");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_folisift"))
+        .arg("mcp")
+        .arg("--root")
+        .arg(root.path())
+        .arg("--profile")
+        .arg(profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn folisift mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "profile-inventory", "version": "0"}
+            }
+        })
+    )
+    .expect("initialize");
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .expect("initialized");
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    )
+    .expect("tools/list");
+    stdin.flush().expect("flush");
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("initialize response");
+    line.clear();
+    reader.read_line(&mut line).expect("tools response");
+    let response: serde_json::Value = serde_json::from_str(&line).expect("tools JSON");
+    let names = response["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str().map(ToString::to_string))
+        .collect::<Vec<_>>();
+    child.kill().expect("kill");
+    child.wait().expect("wait");
+    names
+}
+
+#[test]
+fn mcp_profile_inventory_matches_capabilities() {
+    let expected = [
+        ("core", 10usize),
+        ("source", 15),
+        ("authoring", 11),
+        ("review", 10),
+        ("fast", 14),
+        ("deep", 15),
+    ];
+    for (profile, count) in expected {
+        let names = profile_tools(profile);
+        assert_eq!(names.len(), count, "profile {profile}: {names:?}");
+        assert!(
+            names.len() <= 15,
+            "profile {profile} exceeds max_active_tools"
+        );
+    }
+}
