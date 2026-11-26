@@ -5,7 +5,9 @@
 //! embed, redraw, describe or skip a visual.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use liteparse::config::OutputFormat;
 use liteparse::{LiteParse, LiteParseConfig};
@@ -13,7 +15,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::error::{Error, Result};
+use folisift_core::artifact_lock::{ArtifactLock, atomic_write, sync_directory};
+
+use crate::error::{Error, Result, io};
 use crate::layout::{LayoutBlock, LayoutBlockKind, Rect};
 use crate::pdfium;
 use crate::text::LOW_TEXT_THRESHOLD;
@@ -100,6 +104,10 @@ pub struct CandidateReport {
     pub guide: Option<String>,
     pub source: String,
     pub source_digest: String,
+    /// Total source page count before page selection, including pages with no
+    /// candidates.
+    #[serde(default)]
+    pub source_pages: usize,
     pub scorer_version: u32,
     pub counts: CandidateCounts,
     pub candidates: Vec<VisualCandidate>,
@@ -108,6 +116,8 @@ pub struct CandidateReport {
 }
 
 pub const CANDIDATE_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const CANDIDATE_STORAGE_DIR: &str = "data/visual-candidates";
+pub const CANDIDATE_INDEX_PATH: &str = "data/visual-candidates.json";
 
 /// Deterministic, text-only cache of ranked candidates for a guide.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -128,6 +138,45 @@ pub struct CandidateSource {
     pub candidates: Vec<VisualCandidate>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateStorage {
+    Empty,
+    LegacyIndex,
+    CanonicalDirectory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CandidateIndexStatus {
+    Missing,
+    Current,
+    Stale,
+    Corrupt(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandidateStoreSnapshot {
+    pub manifest: CandidateManifest,
+    pub storage: CandidateStorage,
+    pub index_status: CandidateIndexStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateWriteReport {
+    pub canonical_path: PathBuf,
+    pub index_path: PathBuf,
+    pub imported_sources: usize,
+    pub quarantined_index: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateIndexRebuildReport {
+    pub index_path: PathBuf,
+    pub sources: usize,
+    pub candidates: usize,
+    pub imported_sources: usize,
+    pub quarantined_index: Option<PathBuf>,
+}
+
 impl CandidateManifest {
     pub fn new() -> Self {
         Self {
@@ -139,31 +188,159 @@ impl CandidateManifest {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).map_err(|error| crate::error::io(path, error))?;
-        serde_json::from_slice(&bytes).map_err(|error| crate::error::Error::Parse {
+        let bytes = std::fs::read(path).map_err(|error| io(path, error))?;
+        let manifest: Self = serde_json::from_slice(&bytes).map_err(|error| Error::Parse {
             path: path.to_path_buf(),
             message: format!("visual candidate manifest: {error}"),
+        })?;
+        manifest.validate().map_err(|message| Error::Parse {
+            path: path.to_path_buf(),
+            message,
+        })?;
+        Ok(manifest)
+    }
+
+    /// Atomically write the legacy combined index. New writers should use
+    /// [`CandidateManifest::write_source`] so canonical per-source files and
+    /// the derived index are updated in one guide-locked transaction.
+    pub fn write(&self, path: &Path) -> Result<()> {
+        let guide_dir = path
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new("."));
+        let _lock = ArtifactLock::guide(guide_dir).map_err(|error| artifact_error(path, error))?;
+        self.write_unlocked(path)
+    }
+
+    fn write_unlocked(&self, path: &Path) -> Result<()> {
+        self.validate().map_err(|message| Error::Parse {
+            path: path.to_path_buf(),
+            message,
+        })?;
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(|error| Error::Parse {
+            path: path.to_path_buf(),
+            message: format!("serialize visual candidate manifest: {error}"),
+        })?;
+        bytes.push(b'\n');
+        atomic_write(path, &bytes).map_err(|error| artifact_error(path, error))
+    }
+
+    /// Read the canonical store. The canonical directory wins even when empty;
+    /// the combined index is only a legacy fallback when that directory is
+    /// absent. A corrupt canonical file is always a hard failure.
+    pub fn load_store(guide_dir: &Path) -> Result<CandidateStoreSnapshot> {
+        let directory = guide_dir.join(CANDIDATE_STORAGE_DIR);
+        let index_path = guide_dir.join(CANDIDATE_INDEX_PATH);
+        if directory.exists() {
+            if !directory.is_dir() {
+                return Err(Error::Parse {
+                    path: directory,
+                    message: "canonical visual candidate path is not a directory".to_string(),
+                });
+            }
+            let manifest = Self::read_canonical_unlocked(&directory)?;
+            let index_status = match Self::read(&index_path) {
+                Ok(index) if index == manifest => CandidateIndexStatus::Current,
+                Ok(_) => CandidateIndexStatus::Stale,
+                Err(_error) if !index_path.exists() => CandidateIndexStatus::Missing,
+                Err(error) => CandidateIndexStatus::Corrupt(error.to_string()),
+            };
+            return Ok(CandidateStoreSnapshot {
+                manifest,
+                storage: CandidateStorage::CanonicalDirectory,
+                index_status,
+            });
+        }
+        if index_path.exists() {
+            let manifest = Self::read(&index_path)?;
+            return Ok(CandidateStoreSnapshot {
+                manifest,
+                storage: CandidateStorage::LegacyIndex,
+                index_status: CandidateIndexStatus::Current,
+            });
+        }
+        Ok(CandidateStoreSnapshot {
+            manifest: Self::new(),
+            storage: CandidateStorage::Empty,
+            index_status: CandidateIndexStatus::Missing,
         })
     }
 
-    pub fn write(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| crate::error::io(parent, error))?;
+    /// Persist one complete source report. Locks are acquired guide -> source.
+    /// A legacy combined index is imported only while the canonical directory
+    /// is absent. The derived index is atomically rebuilt before returning.
+    pub fn write_source(
+        guide_dir: &Path,
+        report: &CandidateReport,
+    ) -> Result<CandidateWriteReport> {
+        let _locks = ArtifactLock::guide_and_source(guide_dir, &report.source)
+            .map_err(|error| artifact_error(guide_dir, error))?;
+        let directory = guide_dir.join(CANDIDATE_STORAGE_DIR);
+        if directory.exists() {
+            Self::read_canonical_unlocked(&directory)?;
         }
-        let text =
-            serde_json::to_string_pretty(self).map_err(|error| crate::error::Error::Parse {
-                path: path.to_path_buf(),
-                message: format!("serialize visual candidate manifest: {error}"),
+        let imported_sources = import_legacy_locked(guide_dir)?;
+        let source_manifest = Self::single_source(report);
+        source_manifest.validate().map_err(|message| Error::Parse {
+            path: guide_dir.join(CANDIDATE_INDEX_PATH),
+            message,
+        })?;
+        let canonical_path = guide_dir
+            .join(CANDIDATE_STORAGE_DIR)
+            .join(candidate_manifest_filename(&report.source));
+        source_manifest
+            .write_unlocked(&canonical_path)
+            .map_err(|error| Error::Parse {
+                path: canonical_path.clone(),
+                message: format!("write canonical source manifest: {error}"),
             })?;
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, text + "\n")
-            .map_err(|error| crate::error::io(&temporary, error))?;
-        std::fs::rename(&temporary, path).map_err(|error| crate::error::io(path, error))
+        let manifest = Self::read_canonical_unlocked(&directory)?;
+        let index_path = guide_dir.join(CANDIDATE_INDEX_PATH);
+        let quarantined_index = quarantine_corrupt_index(&index_path)?;
+        manifest.write_unlocked(&index_path)?;
+        Ok(CandidateWriteReport {
+            canonical_path,
+            index_path,
+            imported_sources,
+            quarantined_index,
+        })
     }
 
-    /// Upsert one source report. Other sources are preserved.
+    /// Explicitly rebuild the derived index under the guide lock. A corrupt
+    /// index is quarantined only after canonical data has been read and
+    /// validated, so corruption can never trigger a silent reset.
+    pub fn rebuild_index(guide_dir: &Path) -> Result<CandidateIndexRebuildReport> {
+        let _lock =
+            ArtifactLock::guide(guide_dir).map_err(|error| artifact_error(guide_dir, error))?;
+        let imported_sources = import_legacy_locked(guide_dir)?;
+        let directory = guide_dir.join(CANDIDATE_STORAGE_DIR);
+        let manifest = if directory.exists() {
+            Self::read_canonical_unlocked(&directory)?
+        } else {
+            Self::new()
+        };
+        let index_path = guide_dir.join(CANDIDATE_INDEX_PATH);
+        let quarantined_index = quarantine_corrupt_index(&index_path)?;
+        let report = CandidateIndexRebuildReport {
+            sources: manifest.sources.len(),
+            candidates: manifest
+                .sources
+                .iter()
+                .map(|source| source.candidates.len())
+                .sum(),
+            index_path: index_path.clone(),
+            imported_sources,
+            quarantined_index,
+        };
+        manifest.write_unlocked(&index_path)?;
+        Ok(report)
+    }
+
+    /// Upsert one source report. Other sources are preserved. `source_pages`
+    /// is authoritative; the candidate maximum is only a defensive lower bound
+    /// for legacy callers that deserialize an older report without the field.
     pub fn upsert_source(&mut self, report: &CandidateReport) {
-        let pages = report
+        let candidate_pages = report
             .candidates
             .iter()
             .map(|candidate| candidate.page)
@@ -172,7 +349,7 @@ impl CandidateManifest {
         let entry = CandidateSource {
             source: report.source.clone(),
             source_digest: report.source_digest.clone(),
-            pages,
+            pages: report.source_pages.max(candidate_pages),
             candidates: report.candidates.clone(),
         };
         if let Some(existing) = self
@@ -215,6 +392,243 @@ impl CandidateManifest {
             .iter()
             .find(|entry| entry.source == source)
             .map(|entry| entry.source_digest.as_str())
+    }
+
+    fn single_source(report: &CandidateReport) -> Self {
+        let mut manifest = Self::new();
+        manifest.upsert_source(report);
+        manifest
+    }
+
+    fn read_canonical_unlocked(directory: &Path) -> Result<Self> {
+        let mut paths = std::fs::read_dir(directory)
+            .map_err(|error| io(directory, error))?
+            .map(|entry| {
+                entry
+                    .map(|entry| entry.path())
+                    .map_err(|error| io(directory, error))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        paths.retain(|path| {
+            path.is_file()
+                && path.extension().and_then(|extension| extension.to_str()) == Some("json")
+        });
+        paths.sort();
+        let mut manifests = Vec::new();
+        let mut seen_sources = HashSet::new();
+        for path in paths {
+            let manifest = Self::read(&path)?;
+            if manifest.sources.len() != 1 {
+                return Err(Error::Parse {
+                    path: path.clone(),
+                    message: "canonical candidate file must contain exactly one source".to_string(),
+                });
+            }
+            let source = &manifest.sources[0].source;
+            let expected = candidate_manifest_filename(source);
+            if path.file_name().and_then(|name| name.to_str()) != Some(expected.as_str()) {
+                return Err(Error::Parse {
+                    path: path.clone(),
+                    message: format!(
+                        "canonical candidate filename does not match source {source:?}; expected {expected}"
+                    ),
+                });
+            }
+            if !seen_sources.insert(source.clone()) {
+                return Err(Error::Parse {
+                    path,
+                    message: format!("duplicate canonical candidate source {source:?}"),
+                });
+            }
+            manifests.push(manifest);
+        }
+        let scorer_version = manifests
+            .iter()
+            .map(|manifest| manifest.scorer_version)
+            .min()
+            .unwrap_or(SCORER_VERSION);
+        let generated_from = manifests.first().map_or_else(
+            || "visual_candidates".to_string(),
+            |manifest| manifest.generated_from.clone(),
+        );
+        let mut sources = manifests
+            .into_iter()
+            .flat_map(|manifest| manifest.sources)
+            .collect::<Vec<_>>();
+        sources.sort_by(|left, right| left.source.cmp(&right.source));
+        Ok(Self {
+            schema_version: CANDIDATE_MANIFEST_SCHEMA_VERSION,
+            scorer_version,
+            generated_from,
+            sources,
+        })
+    }
+
+    fn validate(&self) -> std::result::Result<(), String> {
+        if self.schema_version != CANDIDATE_MANIFEST_SCHEMA_VERSION {
+            return Err(format!(
+                "visual candidate manifest schema {} is not supported; expected {CANDIDATE_MANIFEST_SCHEMA_VERSION}",
+                self.schema_version
+            ));
+        }
+        let mut seen_sources = HashSet::new();
+        for source in &self.sources {
+            if source.source.trim().is_empty() {
+                return Err("visual candidate source id must not be empty".to_string());
+            }
+            if !seen_sources.insert(source.source.as_str()) {
+                return Err(format!(
+                    "duplicate visual candidate source {:?}",
+                    source.source
+                ));
+            }
+            let mut seen_candidates = HashSet::new();
+            for candidate in &source.candidates {
+                if candidate.id.trim().is_empty() {
+                    return Err(format!(
+                        "visual candidate in {:?} has an empty id",
+                        source.source
+                    ));
+                }
+                if candidate.source != source.source {
+                    return Err(format!(
+                        "candidate {:?} belongs to {:?}, not {:?}",
+                        candidate.id, candidate.source, source.source
+                    ));
+                }
+                if candidate.page == 0
+                    || (source.pages > 0 && candidate.page > source.pages)
+                    || (source.pages == 0 && !source.candidates.is_empty())
+                {
+                    return Err(format!(
+                        "candidate {:?} page {} is outside source page count {}",
+                        candidate.id, candidate.page, source.pages
+                    ));
+                }
+                if !seen_candidates.insert(candidate.id.as_str()) {
+                    return Err(format!(
+                        "duplicate visual candidate id {:?} in {:?}",
+                        candidate.id, source.source
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Collision-safe canonical filename: `<safe-source-id>-<blake3(source-id)[..8]>.json`.
+pub fn candidate_manifest_filename(source_id: &str) -> String {
+    let digest = blake3::hash(source_id.as_bytes()).to_hex().to_string();
+    let mut key = String::new();
+    for character in source_id.chars() {
+        if key.len() + character.len_utf8() > 80 {
+            break;
+        }
+        if character.is_alphanumeric() || matches!(character, '-' | '_') {
+            key.push(character);
+        } else {
+            key.push('-');
+        }
+    }
+    let key = key.trim_matches('-');
+    let key = if key.is_empty() { "source" } else { key };
+    format!("{key}-{}.json", &digest[..8])
+}
+
+fn import_legacy_locked(guide_dir: &Path) -> Result<usize> {
+    let directory = guide_dir.join(CANDIDATE_STORAGE_DIR);
+    if directory.exists() {
+        if !directory.is_dir() {
+            return Err(Error::Parse {
+                path: directory,
+                message: "canonical visual candidate path is not a directory".to_string(),
+            });
+        }
+        return Ok(0);
+    }
+    let index_path = guide_dir.join(CANDIDATE_INDEX_PATH);
+    if !index_path.exists() {
+        return Ok(0);
+    }
+    let legacy = CandidateManifest::read(&index_path)?;
+    let data_dir = guide_dir.join("data");
+    std::fs::create_dir_all(&data_dir).map_err(|error| io(&data_dir, error))?;
+    let staging = unique_sibling(&data_dir, ".visual-candidates-import", "");
+    std::fs::create_dir(&staging).map_err(|error| io(&staging, error))?;
+    let import = (|| {
+        for source in &legacy.sources {
+            let manifest = CandidateManifest {
+                schema_version: CANDIDATE_MANIFEST_SCHEMA_VERSION,
+                scorer_version: legacy.scorer_version,
+                generated_from: legacy.generated_from.clone(),
+                sources: vec![source.clone()],
+            };
+            manifest.write_unlocked(&staging.join(candidate_manifest_filename(&source.source)))?;
+        }
+        std::fs::rename(&staging, &directory).map_err(|error| io(&directory, error))?;
+        sync_directory(&data_dir).map_err(|error| artifact_error(&data_dir, error))?;
+        Ok(legacy.sources.len())
+    })();
+    if import.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    import
+}
+
+fn quarantine_corrupt_index(index_path: &Path) -> Result<Option<PathBuf>> {
+    if !index_path.exists() {
+        return Ok(None);
+    }
+    match CandidateManifest::read(index_path) {
+        Ok(_) => Ok(None),
+        Err(Error::Parse { .. }) => {
+            let parent = index_path.parent().unwrap_or_else(|| Path::new("."));
+            let quarantine = parent.join(".quarantine");
+            std::fs::create_dir_all(&quarantine).map_err(|error| io(&quarantine, error))?;
+            let destination = unique_sibling(
+                &quarantine,
+                "visual-candidates.corrupt",
+                index_path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or("json"),
+            );
+            std::fs::rename(index_path, &destination).map_err(|error| io(index_path, error))?;
+            sync_directory(&quarantine).map_err(|error| artifact_error(&quarantine, error))?;
+            sync_directory(parent).map_err(|error| artifact_error(parent, error))?;
+            Ok(Some(destination))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+static QUARANTINE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_sibling(parent: &Path, prefix: &str, extension: &str) -> PathBuf {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let counter = QUARANTINE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let suffix = if extension.is_empty() {
+        String::new()
+    } else {
+        format!(".{extension}")
+    };
+    parent.join(format!(
+        "{prefix}-{}.{timestamp}.{counter}{suffix}",
+        std::process::id()
+    ))
+}
+
+fn artifact_error(path: &Path, error: folisift_core::Error) -> Error {
+    match error {
+        folisift_core::Error::Io { source, .. } => io(path, source),
+        other => Error::Parse {
+            path: path.to_path_buf(),
+            message: format!("artifact transaction: {other}"),
+        },
     }
 }
 
@@ -758,6 +1172,7 @@ pub async fn collect_candidates(
         guide,
         source: source_id.to_string(),
         source_digest: digest,
+        source_pages: result.total_pages as usize,
         scorer_version: SCORER_VERSION,
         counts,
         candidates: bounded,
@@ -1573,5 +1988,218 @@ mod tests {
         let mut values = [(1, 50), (2, 80), (3, 20)];
         values.sort_by_key(|value| std::cmp::Reverse(value.1));
         assert_eq!(values[0].1, 80);
+    }
+
+    fn report(source: &str, digest: &str, source_pages: usize) -> CandidateReport {
+        CandidateReport {
+            guide: Some("test".to_string()),
+            source: source.to_string(),
+            source_digest: digest.to_string(),
+            source_pages,
+            scorer_version: SCORER_VERSION,
+            counts: CandidateCounts::default(),
+            candidates: Vec::new(),
+            next: None,
+            policy: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn zero_candidate_sources_keep_their_real_page_count() {
+        let mut manifest = CandidateManifest::new();
+        manifest.upsert_source(&report("PD0", "digest", 87));
+        assert_eq!(manifest.sources[0].pages, 87);
+        assert!(manifest.sources[0].candidates.is_empty());
+        assert_eq!(report("PD0", "digest", 87).source_pages, 87);
+    }
+
+    #[test]
+    fn canonical_filenames_are_safe_and_collision_resistant() {
+        let first = candidate_manifest_filename("a/b");
+        let second = candidate_manifest_filename("a?b");
+        assert_ne!(first, second);
+        assert!(!first.contains('/'));
+        assert!(first.ends_with(".json"));
+    }
+
+    #[test]
+    fn legacy_index_is_a_fallback_and_is_imported_on_first_canonical_write() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut legacy = CandidateManifest::new();
+        legacy.upsert_source(&report("PD0", "old", 12));
+        legacy
+            .write(&directory.path().join(CANDIDATE_INDEX_PATH))
+            .expect("legacy index");
+        let snapshot = CandidateManifest::load_store(directory.path()).expect("legacy read");
+        assert_eq!(snapshot.storage, CandidateStorage::LegacyIndex);
+        assert_eq!(snapshot.manifest.sources[0].pages, 12);
+
+        let written = CandidateManifest::write_source(directory.path(), &report("PD1", "new", 20))
+            .expect("canonical write");
+        assert_eq!(written.imported_sources, 1);
+        let snapshot = CandidateManifest::load_store(directory.path()).expect("canonical read");
+        assert_eq!(snapshot.storage, CandidateStorage::CanonicalDirectory);
+        assert_eq!(snapshot.index_status, CandidateIndexStatus::Current);
+        assert_eq!(snapshot.manifest.sources.len(), 2);
+        assert_eq!(snapshot.manifest.source_digest("PD0"), Some("old"));
+        assert_eq!(snapshot.manifest.source_digest("PD1"), Some("new"));
+    }
+
+    #[test]
+    fn canonical_directory_wins_over_a_conflicting_legacy_index() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        CandidateManifest::write_source(directory.path(), &report("PD0", "canonical", 10))
+            .expect("canonical write");
+        let mut conflicting = CandidateManifest::new();
+        conflicting.upsert_source(&report("PD0", "legacy", 99));
+        conflicting
+            .write(&directory.path().join(CANDIDATE_INDEX_PATH))
+            .expect("legacy overwrite");
+        let snapshot = CandidateManifest::load_store(directory.path()).expect("read");
+        assert_eq!(snapshot.storage, CandidateStorage::CanonicalDirectory);
+        assert_eq!(snapshot.index_status, CandidateIndexStatus::Stale);
+        assert_eq!(snapshot.manifest.source_digest("PD0"), Some("canonical"));
+    }
+
+    #[test]
+    fn corrupt_canonical_data_is_a_hard_failure_and_never_resets() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let written =
+            CandidateManifest::write_source(directory.path(), &report("PD0", "digest", 10))
+                .expect("canonical write");
+        let index_before = std::fs::read(&written.index_path).expect("index");
+        std::fs::write(&written.canonical_path, b"{broken").expect("corrupt canonical");
+        assert!(CandidateManifest::load_store(directory.path()).is_err());
+        assert!(CandidateManifest::rebuild_index(directory.path()).is_err());
+        assert!(
+            CandidateManifest::write_source(directory.path(), &report("PD0", "replacement", 20),)
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(&written.canonical_path).expect("corrupt canonical remains"),
+            b"{broken"
+        );
+        assert_eq!(
+            std::fs::read(&written.index_path).expect("index after failure"),
+            index_before
+        );
+    }
+
+    #[test]
+    fn corrupt_derived_index_is_quarantined_only_by_explicit_rebuild() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let written =
+            CandidateManifest::write_source(directory.path(), &report("PD0", "digest", 10))
+                .expect("canonical write");
+        std::fs::write(&written.index_path, b"{broken").expect("corrupt index");
+        let snapshot = CandidateManifest::load_store(directory.path()).expect("canonical read");
+        assert!(matches!(
+            snapshot.index_status,
+            CandidateIndexStatus::Corrupt(_)
+        ));
+        assert_eq!(snapshot.manifest.sources[0].pages, 10);
+        assert!(written.index_path.exists());
+
+        let rebuilt = CandidateManifest::rebuild_index(directory.path()).expect("rebuild");
+        let quarantined = rebuilt.quarantined_index.expect("quarantine path");
+        assert!(quarantined.is_file());
+        assert_eq!(rebuilt.sources, 1);
+        let snapshot = CandidateManifest::load_store(directory.path()).expect("rebuilt read");
+        assert_eq!(snapshot.index_status, CandidateIndexStatus::Current);
+    }
+
+    #[test]
+    fn six_concurrent_source_writes_preserve_every_manifest() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut threads = Vec::new();
+        for index in 0..6 {
+            let path = directory.path().to_path_buf();
+            threads.push(std::thread::spawn(move || {
+                CandidateManifest::write_source(
+                    &path,
+                    &report(
+                        &format!("PD{index}"),
+                        &format!("digest-{index}"),
+                        index + 10,
+                    ),
+                )
+                .expect("source write");
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("writer");
+        }
+        let snapshot = CandidateManifest::load_store(directory.path()).expect("read");
+        assert_eq!(snapshot.manifest.sources.len(), 6);
+        assert_eq!(snapshot.index_status, CandidateIndexStatus::Current);
+        assert_eq!(
+            std::fs::read_dir(directory.path().join(CANDIDATE_STORAGE_DIR))
+                .expect("canonical dir")
+                .filter_map(|entry| entry.ok())
+                .filter(
+                    |entry| entry.path().extension().and_then(|value| value.to_str())
+                        == Some("json")
+                )
+                .count(),
+            6
+        );
+    }
+
+    #[test]
+    fn concurrent_same_source_writes_leave_one_complete_manifest() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut threads = Vec::new();
+        for index in 0..8 {
+            let path = directory.path().to_path_buf();
+            threads.push(std::thread::spawn(move || {
+                CandidateManifest::write_source(
+                    &path,
+                    &report("PD0", &format!("digest-{index}"), 100 + index),
+                )
+                .expect("source write");
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("writer");
+        }
+        let snapshot = CandidateManifest::load_store(directory.path()).expect("read");
+        assert_eq!(snapshot.manifest.sources.len(), 1);
+        assert!(snapshot.manifest.sources[0].pages >= 100);
+        assert_eq!(snapshot.index_status, CandidateIndexStatus::Current);
+    }
+
+    #[test]
+    fn multiprocess_same_source_writes_keep_canonical_and_index_consistent() {
+        const CHILD_ENV: &str = "FOLISIFT_CANDIDATE_STORE_TEST_DIR";
+        if let Some(directory) = std::env::var_os(CHILD_ENV) {
+            CandidateManifest::write_source(
+                Path::new(&directory),
+                &report("PD0", &format!("process-{}", std::process::id()), 100),
+            )
+            .expect("source write");
+            return;
+        }
+
+        use std::process::Command;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut children = Vec::new();
+        for _ in 0..4 {
+            children.push(
+                Command::new(std::env::current_exe().expect("test executable"))
+                    .arg("--exact")
+                    .arg("visual_candidates::tests::multiprocess_same_source_writes_keep_canonical_and_index_consistent")
+                    .arg("--nocapture")
+                    .env(CHILD_ENV, directory.path())
+                    .spawn()
+                    .expect("spawn child"),
+            );
+        }
+        for mut child in children {
+            assert!(child.wait().expect("child").success());
+        }
+        let snapshot = CandidateManifest::load_store(directory.path()).expect("read");
+        assert_eq!(snapshot.manifest.sources.len(), 1);
+        assert_eq!(snapshot.manifest.sources[0].pages, 100);
+        assert_eq!(snapshot.index_status, CandidateIndexStatus::Current);
     }
 }
