@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use folisift_build::build as build_guide;
+use folisift_build::{
+    apply_audit_policy, audit_config_for, build as build_guide, expected_h1_titles,
+};
 use folisift_core::{Guide, ScaffoldOptions, Workspace, list_guides, scaffold, version};
 use folisift_links::{
     DEFAULT_MODEL, Embedder, LinkIndex, LinkOptions, Model2VecEmbedder, find_model_dir,
@@ -769,19 +771,6 @@ fn select_coverage_manifest(
     }
 }
 
-fn audit_options_for(
-    workspace: &folisift_core::Workspace,
-    style: &folisift_core::StyleProfile,
-) -> Result<folisift_parse::AuditOptions, Box<dyn std::error::Error>> {
-    let loaded = styles::load_with(
-        workspace.root(),
-        &style.aesthetic,
-        Some(style.palette.as_str()),
-        Some(style.fonts.as_str()),
-    )?;
-    Ok(folisift_parse::AuditOptions::from_tokens(&loaded.tokens))
-}
-
 fn write_pdf(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -1021,22 +1010,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             strict,
         } => {
             let pdf = workspace.resolve_read(&pdf)?;
-            let options = match guide {
+            let config = match guide {
                 Some(slug) => {
                     let guide = Guide::load(&workspace, &slug)?;
-                    let mut options = audit_options_for(&workspace, &guide.style())?;
-                    if let Some(policy) = &guide.config.audit {
-                        options
-                            .intentional_pages
-                            .extend(policy.intentional_pages.iter().copied());
-                        options.intentional_pages.sort_unstable();
-                        options.intentional_pages.dedup();
-                    }
-                    options
+                    let mut config = audit_config_for(&workspace, &guide.style())?;
+                    apply_audit_policy(&mut config.options, &guide);
+                    let markdown = std::fs::read_to_string(&guide.content).unwrap_or_default();
+                    config = config.with_expected_h1(expected_h1_titles(&markdown));
+                    config
                 }
-                None => folisift_parse::AuditOptions::default(),
+                None => folisift_parse::AuditConfig::default(),
             };
-            let report = folisift_parse::audit_pdf_with(&pdf, expected_pages, options)?;
+            let report = folisift_parse::audit_pdf_with_config(&pdf, expected_pages, config)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !report.passed {
                 return Err("layout audit failed".into());

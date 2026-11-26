@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use folisift_core::{Guide, StyleProfile, Workspace, gates as core_gates, version};
 use folisift_parse::{
-    AuditOptions, CoverageManifest, GuideVisualReport, Inventory, LayoutAudit, VisualAudit,
-    analyze_sources, check_coverage,
+    AuditConfig, AuditOptions, CoverageManifest, GuideVisualReport, Inventory, LayoutAudit,
+    VisualAudit, analyze_sources, check_coverage,
 };
 use folisift_render::{RenderOptions, Rendered, render, styles};
 
@@ -219,10 +219,21 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
                 &mut staged
             );
         }
-        let mut audit_options = audit_options_for(workspace, &style)?;
-        apply_audit_policy(&mut audit_options, &guide);
-        match folisift_parse::audit_pdf_with(audit_path, None, audit_options) {
+        let mut audit_config = audit_config_for(workspace, &style)?;
+        apply_audit_policy(&mut audit_config.options, &guide);
+        let expected_h1 = expected_h1_titles(&markdown);
+        audit_config = audit_config.with_expected_h1(expected_h1);
+        match folisift_parse::audit_pdf_with_config(audit_path, None, audit_config) {
             Ok(report) => {
+                if !report.passed && report.issues.is_empty() {
+                    gate_failure!(
+                        &mut gate_report,
+                        request,
+                        "rendered-artifact",
+                        "rendered artifact audit failed without itemized issues".to_string(),
+                        &mut staged
+                    );
+                }
                 if !report.underfilled_pages.is_empty() {
                     let pages = report
                         .underfilled_pages
@@ -248,6 +259,22 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
                         request,
                         "page-budget",
                         page_issues.join("\n"),
+                        &mut staged
+                    );
+                }
+                if !report.passed
+                    && !gate_report.gates.iter().any(|gate| {
+                        gate.name == "rendered-artifact" && gate.status == gates::GateStatus::Fail
+                    })
+                {
+                    gate_failure!(
+                        &mut gate_report,
+                        request,
+                        "rendered-artifact",
+                        format!(
+                            "rendered artifact audit failed:\n- {}",
+                            report.issues.join("\n- ")
+                        ),
                         &mut staged
                     );
                 }
@@ -773,10 +800,12 @@ pub fn audit_guide(
     expected_pages: Option<usize>,
 ) -> Result<LayoutAudit> {
     let guide = Guide::load(workspace, slug)?;
-    let mut options = audit_options_for(workspace, &guide.style())?;
-    apply_audit_policy(&mut options, &guide);
+    let mut config = audit_config_for(workspace, &guide.style())?;
+    apply_audit_policy(&mut config.options, &guide);
+    let markdown = std::fs::read_to_string(&guide.content).unwrap_or_default();
+    config = config.with_expected_h1(expected_h1_titles(&markdown));
     let pdf = pdf.map_or_else(|| guide.output.clone(), Path::to_path_buf);
-    folisift_parse::audit_pdf_with(&pdf, expected_pages, options).map_err(Error::from)
+    folisift_parse::audit_pdf_with_config(&pdf, expected_pages, config).map_err(Error::from)
 }
 
 /// One compact release report: build, coverage, audit, visual, cards, claims
@@ -954,13 +983,29 @@ pub fn apply_audit_policy(options: &mut AuditOptions, guide: &Guide) {
 }
 
 pub fn audit_options_for(workspace: &Workspace, style: &StyleProfile) -> Result<AuditOptions> {
+    Ok(audit_config_for(workspace, style)?.options)
+}
+
+/// Resolve the full audit config, including style artifact bands.
+pub fn audit_config_for(workspace: &Workspace, style: &StyleProfile) -> Result<AuditConfig> {
     let loaded = styles::load_with(
         workspace.root(),
         &style.aesthetic,
         Some(style.palette.as_str()),
         Some(style.fonts.as_str()),
     )?;
-    Ok(AuditOptions::from_tokens(&loaded.tokens))
+    Ok(AuditConfig::from_tokens(&loaded.tokens))
+}
+
+/// Expected level-1 bookmarks come from the host-written Markdown render plan.
+pub fn expected_h1_titles(markdown: &str) -> Vec<String> {
+    markdown
+        .lines()
+        .filter_map(|line| line.strip_prefix("# "))
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(ToString::to_string)
+        .collect()
 }
 
 #[derive(Debug, Clone)]

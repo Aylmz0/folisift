@@ -3586,21 +3586,24 @@ impl FolisiftServer {
             params.expected_pages,
         )
         .map_err(|error| error.to_string())?;
-        if !report.passed {
-            return Err(format!("layout audit failed: {}", report.issues.join("; ")));
-        }
-        if params.strict.unwrap_or(true) && !report.underfilled_pages.is_empty() {
-            let pages = report
-                .underfilled_pages
-                .iter()
-                .map(|page| page.page)
-                .collect::<Vec<_>>();
-            return Err(format!("underfilled body pages: {pages:?}"));
-        }
-        Ok(Json(shape_response(
-            serde_json::to_value(report).map_err(|error| error.to_string())?,
-            &params.response,
-        )))
+        let value = serde_json::to_value(report).map_err(|error| error.to_string())?;
+        let strict = params.strict.unwrap_or(true);
+        let underfilled = value["underfilled_pages"].as_array().map_or(0, Vec::len);
+        let passed = value["passed"].as_bool().unwrap_or(false) && !(strict && underfilled > 0);
+        let mut result = json!({
+            "passed": passed,
+            "strict": strict,
+            "issues": value["issues"],
+            "underfilled_pages": value["underfilled_pages"],
+            "layout_violations": value["layout_violations"],
+            "layout_violations_truncated": value["layout_violations_truncated"],
+            "missing_glyph_details": value["missing_glyph_details"],
+            "missing_glyph_details_truncated": value["missing_glyph_details_truncated"],
+            "report": value,
+        });
+        summarize_arrays(&mut result, 4);
+        shrink_to_budget(&mut result, 16_000);
+        Ok(Json(shape_response(result, &params.response)))
     }
 
     #[tool(
