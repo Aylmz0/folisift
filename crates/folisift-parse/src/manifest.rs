@@ -303,6 +303,7 @@ impl CoverageManifest {
             empty_sections,
             weak_sections,
             unknown_claims: Vec::new(),
+            todo_sections: crate::coverage::todo_sections(markdown),
             duplicate_claims: Vec::new(),
             duplicate_sections: Vec::new(),
             audit_missing: false,

@@ -33,6 +33,10 @@ pub struct CoverageReport {
     pub empty_sections: Vec<String>,
     pub weak_sections: Vec<String>,
     pub unknown_claims: Vec<String>,
+    /// `##` sections whose only content is one or more actionable TODO markers.
+    /// They are empty for coverage, never weak-only content.
+    #[serde(default)]
+    pub todo_sections: Vec<String>,
     pub duplicate_claims: Vec<String>,
     pub duplicate_sections: Vec<String>,
     pub audit_missing: bool,
@@ -104,6 +108,7 @@ pub fn check_coverage(
     threshold: f64,
 ) -> CoverageReport {
     let lines = guide_lines(guide_markdown);
+    let todo_sections = todo_sections(guide_markdown);
     let sections_by_number = guide_section_chars(guide_markdown);
     let duplicate_sections = guide_duplicate_sections(guide_markdown);
     let claims = scan_claims(guide_markdown);
@@ -209,6 +214,7 @@ pub fn check_coverage(
         empty_sections,
         weak_sections,
         unknown_claims,
+        todo_sections,
         duplicate_claims: claims.duplicates,
         duplicate_sections,
         audit_missing,
@@ -283,6 +289,14 @@ impl CoverageReport {
             );
         }
         let _ = writeln!(out, "- Boş bölüm: **{}**", self.empty_sections.len());
+        if !self.todo_sections.is_empty() {
+            let _ = writeln!(
+                out,
+                "- TODO bölüm: **{}** ({})",
+                self.todo_sections.len(),
+                self.todo_sections.join(", ")
+            );
+        }
         let _ = writeln!(
             out,
             "- Bilinmeyen covers: **{}**",
@@ -518,7 +532,66 @@ fn guide_duplicate_sections(markdown: &str) -> Vec<String> {
     duplicates
 }
 
+/// `##` sections whose body contains only TODO markers (and other HTML
+/// comments). Nested `###` content stays in its parent section.
+pub fn todo_sections(markdown: &str) -> Vec<String> {
+    let markdown = strip_frontmatter(markdown);
+    let mut out = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    let mut fenced = false;
+
+    fn finalize(out: &mut Vec<String>, current: Option<(String, String)>) {
+        if let Some((title, body)) = current
+            && body.contains("<!-- TODO:")
+            && count_body_chars(&body) == 0
+        {
+            out.push(title);
+        }
+    }
+
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        if let Some(title) = line.trim_start().strip_prefix("## ") {
+            finalize(&mut out, current.take());
+            current = Some((title.trim().to_string(), String::new()));
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            // Nested headings are structure, not section body text.
+            continue;
+        }
+        if let Some((_, body)) = &mut current {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    finalize(&mut out, current);
+    out
+}
+
+fn strip_html_comments(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start + 4..].find("-->") else {
+            return out;
+        };
+        rest = &rest[start + 4 + end + 3..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn count_body_chars(body: &str) -> usize {
+    let body = strip_html_comments(body);
     body.lines()
         .filter(|line| {
             let trimmed = line.trim();
@@ -845,6 +918,23 @@ mod tests {
         assert_eq!(report.claimed, 3);
         assert_eq!(report.gate_total, 3);
         assert_eq!(report.missing, 0);
+    }
+
+    #[test]
+    fn html_comments_and_todo_markers_do_not_count_as_body_text() {
+        let markdown = "<!-- audit -->\n<!-- covers: PD0:0.1 -->\n## 0.1 Giriş ve amaçlar\n\n<!-- TODO: source=PD0 section=0.1 page=3 -->\n\n### Alt başlık\n\n<!-- TODO: source=PD0 section=0.1.1 page=3 -->\n\n## 0.2 Programlama dili nedir?\n\nKısa bir tanım.\n";
+        let report = check_coverage(&inventory(), markdown, DEFAULT_THRESHOLD);
+        assert_eq!(report.todo_sections, vec!["0.1 Giriş ve amaçlar"]);
+        let section = &report.sources[0].sections[0];
+        assert_eq!(section.body_chars, 0);
+        assert!(section.empty, "{section:?}");
+        assert!(!report.weak_sections.iter().any(|item| item.contains("0.1")));
+    }
+
+    #[test]
+    fn multiline_html_comments_are_ignored_in_body_counts() {
+        let body = "Kısa.\n<!-- TODO: source=PD0\n section=0.1\n page=3 -->\nKısa.\n";
+        assert_eq!(count_body_chars(body), 10);
     }
 
     #[test]

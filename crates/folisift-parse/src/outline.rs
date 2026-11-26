@@ -349,6 +349,20 @@ fn sanitize_source_title(value: &str) -> String {
         .join(" ")
 }
 
+/// One actionable, non-citation TODO marker. `page=0` means the source page is
+/// not known yet; it is deliberately not an invented page reference.
+fn todo_marker(source: &str, section: &str, page: usize) -> String {
+    format!("<!-- TODO: source={source} section={section} page={page} -->\n")
+}
+
+fn slug(value: &str) -> String {
+    value
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// Render the greenfield guide skeleton from a built outline.
 pub fn skeleton_markdown(
     title: &str,
@@ -363,8 +377,33 @@ pub fn skeleton_markdown(
         .map(|source| source.filename.trim_end_matches(".pdf").to_string())
         .collect::<Vec<_>>()
         .join(", ");
+    let first_source = inventory
+        .sources
+        .first()
+        .map(|source| source.filename.trim_end_matches(".pdf"))
+        .unwrap_or("SOURCE");
+    // Selective genres get a draft declaration scope covering the inventory.
+    // The host keeps or edits it in frontmatter; it is not citation evidence.
+    let scope_ranges = folisift_core::gates::uses_revision_coverage(structure).then(|| {
+        inventory
+            .sources
+            .iter()
+            .map(|source| {
+                format!(
+                    "{}:1-{}",
+                    source.filename.trim_end_matches(".pdf"),
+                    source.pages.max(1)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    let scope_frontmatter = scope_ranges
+        .as_ref()
+        .map(|ranges| format!("source_scope: {ranges:?}\nsource_scope_mode: declaration\n"))
+        .unwrap_or_default();
     let mut body = format!(
-        "---\ntitle: {title:?}\nrunning: {title:?}\nlanguage: {language:?}\nsources: [{source_ids}]\n---\n\n"
+        "---\ntitle: {title:?}\nrunning: {title:?}\nlanguage: {language:?}\nsources: [{source_ids}]\n{scope_frontmatter}---\n\n"
     );
     if language == "en" {
         body.push_str(
@@ -377,14 +416,32 @@ pub fn skeleton_markdown(
     }
 
     if structure == "irac" {
+        let parts: &[(&str, &str)] = if language == "en" {
+            &[
+                ("Case", "issue"),
+                ("Case", "rule"),
+                ("Case", "application"),
+                ("Case", "conclusion"),
+            ]
+        } else {
+            &[
+                ("Dava", "sorun"),
+                ("Dava", "kural"),
+                ("Dava", "uygulama"),
+                ("Dava", "sonuc"),
+            ]
+        };
+        let subtitles: &[&str] = if language == "en" {
+            &["Issue", "Rule", "Application", "Conclusion"]
+        } else {
+            &["Sorun", "Kural", "Uygulama", "Sonuç"]
+        };
         for case in 1..=10 {
-            if language == "en" {
+            body.push_str(&format!("## {} {case}\n\n", parts[0].0));
+            for (subtitle, (_, key)) in subtitles.iter().zip(parts) {
                 body.push_str(&format!(
-                    "## Case {case}\n\n### Issue\n\nDescribe the legal issue. [PD0, p. 1]\n\n### Rule\n\nState the applicable rule. [PD0, p. 1]\n\n### Application\n\nApply the rule to the facts. [PD0, p. 1]\n\n### Conclusion\n\nGive the reasoned conclusion. [PD0, p. 1]\n\n"
-                ));
-            } else {
-                body.push_str(&format!(
-                    "## Dava {case}\n\n### Sorun\n\nÇözülecek hukuki soruyu yaz. [PD0, s. 1]\n\n### Kural\n\nUygulanacak norm ve içtihadı yaz. [PD0, s. 1]\n\n### Uygulama\n\nKuralı olaya uygula. [PD0, s. 1]\n\n### Sonuç\n\nGerekçeli sonucu yaz. [PD0, s. 1]\n\n"
+                    "### {subtitle}\n\n{}",
+                    todo_marker(first_source, &format!("case-{case}-{key}"), 0)
                 ));
             }
         }
@@ -400,21 +457,14 @@ pub fn skeleton_markdown(
                 name = chapter.title,
             ));
             if chapter.headings.is_empty() {
-                let (heading, note) = if language == "en" {
-                    ("Giriş", "This section will be written from the source.")
-                } else {
-                    ("Giriş", "Bu bölüm kaynaktan yazılacaktır.")
-                };
-                body.push_str(&format!("## {heading}\n\n{note}\n\n"));
+                body.push_str(&format!(
+                    "## Giriş\n\n{}",
+                    todo_marker(&chapter.source, "giris", 1)
+                ));
                 continue;
             }
             for heading in &chapter.headings {
                 let hashes = "#".repeat(usize::from(heading.level));
-                let note = if language == "en" {
-                    "This section will be written from the source.".to_string()
-                } else {
-                    "Bu bölüm kaynaktan yazılacaktır.".to_string()
-                };
                 let covers = if heading.number.is_empty() {
                     String::new()
                 } else {
@@ -424,8 +474,14 @@ pub fn skeleton_markdown(
                         number = heading.number
                     )
                 };
+                let section = if heading.number.is_empty() {
+                    slug(&heading.title)
+                } else {
+                    heading.number.clone()
+                };
+                let todo = todo_marker(&chapter.source, &section, heading.page);
                 body.push_str(&format!(
-                    "{covers}{hashes} {heading}\n\n{note}\n\n",
+                    "{covers}{hashes} {heading}\n\n{todo}",
                     heading = heading.heading,
                 ));
             }
@@ -439,24 +495,31 @@ pub fn skeleton_markdown(
         } else {
             body.push_str("::: chapter part=\"C · YAPI\" side=\"ÇERÇEVE\" kicker=\"C\" title=\"Yapı denetim listesi\" toc=\"Yapı denetim listesi\" running=\"Yapı denetim listesi\" subs=false\n:::\n\n");
         }
-        for (section, hint, level) in required {
-            let hint = if language == "en" {
-                "Source content goes here.".to_string()
-            } else {
-                hint
-            };
+        for (section, _hint, level) in required {
             body.push_str(&format!(
-                "{} {section}\n\n{hint}\n\n",
-                "#".repeat(usize::from(level))
+                "{} {section}\n\n{}",
+                "#".repeat(usize::from(level)),
+                todo_marker(first_source, &slug(&section), 0)
             ));
         }
     }
     body.push_str("<!-- audit -->\n");
     if language == "en" {
-        body.push_str("::: chapter part=\"AUDIT\" side=\"QUALITY\" kicker=\"AUDIT\" title=\"Coverage audit\" toc=\"Coverage audit\" running=\"Coverage audit\" subs=false\n:::\n\n## Coverage\n\nSource coverage and limitations will be reported here.\n");
+        body.push_str("::: chapter part=\"AUDIT\" side=\"QUALITY\" kicker=\"AUDIT\" title=\"Coverage audit\" toc=\"Coverage audit\" running=\"Coverage audit\" subs=false\n:::\n\n## Coverage\n\n");
     } else {
-        body.push_str("::: chapter part=\"DENETİM\" side=\"KALİTE\" kicker=\"DENETİM\" title=\"Kapsam denetimi\" toc=\"Kapsam denetimi\" running=\"Kapsam denetimi\" subs=false\n:::\n\n## Kapsam\n\nKaynak kapsamı ve sınırlamalar burada raporlanacaktır.\n");
+        body.push_str("::: chapter part=\"DENETİM\" side=\"KALİTE\" kicker=\"DENETİM\" title=\"Kapsam denetimi\" toc=\"Kapsam denetimi\" running=\"Kapsam denetimi\" subs=false\n:::\n\n## Kapsam\n\n");
     }
+    if let Some(ranges) = &scope_ranges {
+        let sentence = if language == "en" {
+            format!(
+                "Declared source scope: {ranges}. This declaration is not citation evidence.\n\n"
+            )
+        } else {
+            format!("Beyan edilen kaynak kapsamı: {ranges}. Bu beyan atıf kanıtı değildir.\n\n")
+        };
+        body.push_str(&sentence);
+    }
+    body.push_str(&todo_marker(first_source, "audit", 0));
     if !outline.items.is_empty() {
         if language == "en" {
             body.push_str("\n| Source | Section | Page | Status |\n|---|---|---:|---|\n");
@@ -473,14 +536,6 @@ pub fn skeleton_markdown(
         }
         body.push('\n');
     }
-    let citation_source = inventory
-        .sources
-        .first()
-        .map(|source| source.filename.trim_end_matches(".pdf"))
-        .unwrap_or("SOURCE");
-    body = body
-        .replace("[PD0, s. 1]", &format!("[{citation_source}, s. 1]"))
-        .replace("[PD0, p. 1]", &format!("[{citation_source}, p. 1]"));
     body
 }
 
@@ -667,6 +722,52 @@ mod tests {
         let inventory = inventory(source(Vec::new()));
         let outline = Outline::build(&inventory, &[layout]);
         assert!(outline.items.iter().any(|heading| heading.number == "10.2"));
+    }
+
+    #[test]
+    fn skeleton_uses_actionable_todos_without_invented_citations() {
+        let headings = vec![Heading {
+            heading: "2.18 Kapsam konusu".to_string(),
+            page: 26,
+            level: None,
+            block_id: None,
+        }];
+        let inventory = inventory(source(headings));
+        let outline = Outline::build(&inventory, &[]);
+        let markdown = skeleton_markdown("Test", "tr", "a-g", &inventory, &outline);
+        assert!(markdown.contains("<!-- TODO: source=PD2 section=2.18 page=26 -->"));
+        assert!(!markdown.contains("[PD0, s. 1]"));
+        assert!(!markdown.contains("[PD2, s. 1]"));
+        assert!(!markdown.contains("Bu bölüm kaynaktan yazılacaktır"));
+    }
+
+    #[test]
+    fn irac_placeholders_carry_no_invented_page_citations() {
+        let markdown = skeleton_markdown(
+            "Test",
+            "tr",
+            "irac",
+            &inventory(source(Vec::new())),
+            &Outline::build(&inventory(source(Vec::new())), &[]),
+        );
+        assert!(markdown.contains("<!-- TODO: source=PD2 section=case-1-sorun page=0 -->"));
+        assert!(!markdown.contains("[PD0, s. 1]"));
+        assert!(!markdown.contains("[PD2, s. 1]"));
+    }
+
+    #[test]
+    fn selective_skeleton_carries_a_declaration_scope_draft() {
+        let markdown = skeleton_markdown(
+            "Test",
+            "tr",
+            "revision-sheet",
+            &inventory(source(Vec::new())),
+            &Outline::build(&inventory(source(Vec::new())), &[]),
+        );
+        assert!(markdown.contains("source_scope: \"PD2:1-1\""));
+        assert!(markdown.contains("source_scope_mode: declaration"));
+        assert!(markdown.contains("Beyan edilen kaynak kapsamı: PD2:1-1"));
+        assert!(!markdown.contains("[PD2, s."));
     }
 
     #[test]

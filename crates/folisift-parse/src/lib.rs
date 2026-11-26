@@ -51,6 +51,7 @@ pub use brief::{
 };
 pub use coverage::{
     CoverageReport, DEFAULT_THRESHOLD, MIN_SECTION_CHARS, check_coverage, guide_body_chars,
+    todo_sections,
 };
 pub use error::{Error, Result};
 pub use font_program::{
