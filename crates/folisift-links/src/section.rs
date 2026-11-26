@@ -603,6 +603,134 @@ fn sort_candidates(candidates: &mut [SectionCandidate]) {
     });
 }
 
+/// Read a logical section through the shared alias grammar.
+///
+/// Contiguous split sections are concatenated in source/page order. On an
+/// ambiguous or unknown alias the resolution (including at most five real
+/// candidates) is returned instead of guessing.
+pub fn read_section_alias(
+    layouts: &[SourceLayout],
+    query: &str,
+    source: Option<&str>,
+    max_chars: usize,
+    offset: usize,
+    mode: &str,
+) -> std::result::Result<folisift_parse::SectionRead, SectionResolution> {
+    let sections = layouts
+        .iter()
+        .filter(|layout| {
+            source.is_none_or(|wanted| {
+                layout.source.eq_ignore_ascii_case(wanted)
+                    || layout
+                        .source
+                        .trim_end_matches(".pdf")
+                        .eq_ignore_ascii_case(wanted.trim_end_matches(".pdf"))
+            })
+        })
+        .flat_map(|layout| sections_from_layout(layout, 24_000))
+        .collect::<Vec<_>>();
+    let resolver = SectionResolver::new(&sections);
+    let resolution = resolver.resolve(query);
+    if resolution.ambiguous || resolution.not_found || resolution.resolved_section_ids.is_empty() {
+        return Err(resolution);
+    }
+    let selected = resolution
+        .resolved_section_ids
+        .iter()
+        .filter_map(|id| sections.iter().find(|section| section.id == *id))
+        .collect::<Vec<_>>();
+    let first = selected[0];
+    let full = selected
+        .iter()
+        .map(|section| section.text.trim())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let chars = full.chars().count();
+    let max_chars = max_chars.clamp(20, 24_000);
+    let start = offset.min(chars);
+    let text = match mode {
+        "summary" => summary_text(&full, max_chars),
+        "claims" => claim_text(&full),
+        "tables" => full
+            .lines()
+            .filter(|line| line.contains('|'))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => full.chars().skip(start).take(max_chars).collect::<String>(),
+    };
+    let truncated = if mode == "full" {
+        start + text.chars().count() < chars
+    } else {
+        text.chars().count() > max_chars
+    };
+    let text = text.chars().take(max_chars).collect::<String>();
+    let heading = first.heading.clone().unwrap_or_else(|| query.to_string());
+    let level = if heading.matches('.').count() >= 2 {
+        "heading"
+    } else if heading.matches('.').count() == 1 {
+        "section"
+    } else {
+        "chapter"
+    };
+    Ok(folisift_parse::SectionRead {
+        source: first.source.clone(),
+        heading,
+        level: level.to_string(),
+        mode: mode.to_string(),
+        page_start: selected
+            .iter()
+            .map(|section| section.page_start)
+            .min()
+            .unwrap_or(1),
+        page_end: selected
+            .iter()
+            .map(|section| section.page_end)
+            .max()
+            .unwrap_or(1),
+        text,
+        chars,
+        estimated_tokens: chars.div_ceil(4),
+        truncated,
+        next_offset: (mode == "full" && truncated).then_some(start + max_chars),
+    })
+}
+
+fn summary_text(text: &str, max_chars: usize) -> String {
+    let sentences = text
+        .split_inclusive(['.', '!', '?'])
+        .map(str::trim)
+        .filter(|sentence| !sentence.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let source = if sentences.chars().count() >= 80 {
+        sentences
+    } else {
+        text.to_string()
+    };
+    source.chars().take(max_chars).collect()
+}
+
+fn claim_text(text: &str) -> String {
+    let kept = text
+        .split_inclusive(['.', '!', '?'])
+        .map(str::trim)
+        .filter(|sentence| {
+            sentence.chars().count() >= 20
+                && (sentence.contains('[')
+                    || sentence.chars().any(|character| character.is_ascii_digit())
+                    || sentence.to_lowercase().contains("artar")
+                    || sentence.to_lowercase().contains("azalır"))
+        })
+        .collect::<Vec<_>>();
+    if kept.is_empty() {
+        text.to_string()
+    } else {
+        kept.join("\n")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,6 +948,41 @@ mod tests {
                 .candidates
         );
         assert!(resolver.resolve("unrelated").candidates.is_empty());
+    }
+
+    #[test]
+    fn alias_read_merges_contiguous_split_sections() {
+        let pages = vec![
+            PageLayout {
+                page: 1,
+                page_label: None,
+                width: 600.0,
+                height: 800.0,
+                content_bounds: None,
+                blocks: vec![
+                    block("p1-h", LayoutBlockKind::Heading, "2.1 Memory"),
+                    block("p1-p", LayoutBlockKind::Paragraph, "First part."),
+                ],
+            },
+            PageLayout {
+                page: 2,
+                page_label: None,
+                width: 600.0,
+                height: 800.0,
+                content_bounds: None,
+                blocks: vec![
+                    block("p2-h", LayoutBlockKind::Heading, "2.1 Memory"),
+                    block("p2-p", LayoutBlockKind::Paragraph, "Second part."),
+                ],
+            },
+        ];
+        let layout = SourceLayout::new("PD2", 2, pages);
+        let read = read_section_alias(&[layout], "PD2:section:2.1", None, 100, 0, "full")
+            .expect("resolved section");
+        assert_eq!(read.page_start, 1);
+        assert_eq!(read.page_end, 2);
+        assert!(read.text.contains("First part."));
+        assert!(read.text.contains("Second part."));
     }
 
     #[test]

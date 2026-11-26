@@ -73,8 +73,8 @@ pub fn find_model_dir(workspace_root: &Path) -> Option<PathBuf> {
 }
 pub use model::{Model2VecEmbedder, verify_model_dir};
 pub use section::{
-    Section, SectionCandidate, SectionResolution, SectionResolver, resolve_section_alias,
-    sections_from_layout,
+    Section, SectionCandidate, SectionResolution, SectionResolver, read_section_alias,
+    resolve_section_alias, sections_from_layout,
 };
 pub use store::{LINKS_SCHEMA_VERSION, read_report, write_markdown_report, write_report};
 pub use topics::{

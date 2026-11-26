@@ -373,9 +373,9 @@ pub struct SectionBriefParams {
 pub struct ReadSectionParams {
     /// Guide slug.
     pub guide: String,
-    /// Source id: PD0, PD0.pdf or sources/PD0.pdf.
-    pub source: String,
-    /// Heading text or number.
+    /// Optional source id; omit for SOURCE:HEADING or an exact section ID.
+    pub source: Option<String>,
+    /// Heading, SOURCE:HEADING, SOURCE:section:NUMBER or exact section ID.
     pub heading: String,
     /// Maximum characters; default 4000.
     pub max_chars: Option<usize>,
@@ -3699,29 +3699,41 @@ impl FolisiftServer {
     ) -> Result<Json<Value>, String> {
         let guide =
             Guide::load(&self.workspace, &params.guide).map_err(|error| error.to_string())?;
-        let block_path = folisift_parse::block_path(&guide.dir, &params.source)
-            .map_err(|error| error.to_string())?;
-        let layout = folisift_parse::SourceLayout::read_json(&block_path)
-            .map_err(|error| error.to_string())?;
+        let layouts = if let Some(source) = &params.source {
+            let block_path = folisift_parse::block_path(&guide.dir, source)
+                .map_err(|error| error.to_string())?;
+            vec![
+                folisift_parse::SourceLayout::read_json(&block_path)
+                    .map_err(|error| error.to_string())?,
+            ]
+        } else {
+            read_layouts(&guide.dir.join("data/blocks")).map_err(|error| error.to_string())?
+        };
         let max_chars = params
             .max_tokens
             .map_or(params.max_chars.unwrap_or(4000), |tokens| {
                 tokens.saturating_mul(4)
             });
-        let read = folisift_parse::read_section_mode(
-            &layout,
+        match folisift_links::read_section_alias(
+            &layouts,
             &params.heading,
+            params.source.as_deref(),
             max_chars,
             params.offset.unwrap_or(0),
             params.mode.as_deref().unwrap_or("full"),
-        )
-        .ok_or_else(|| {
-            let candidates = folisift_parse::section_candidates(&layout, &params.heading);
-            section_not_found(&params.source, &params.heading, &candidates)
-        })?;
-        Ok(Json(
-            serde_json::to_value(read).map_err(|error| error.to_string())?,
-        ))
+        ) {
+            Ok(read) => {
+                let mut value = serde_json::to_value(read).map_err(|error| error.to_string())?;
+                value["found"] = json!(true);
+                value["alias_resolved"] = json!(true);
+                Ok(Json(value))
+            }
+            Err(resolution) => Ok(Json(json!({
+                "found": false,
+                "guide": guide.slug,
+                "resolution": resolution,
+            }))),
+        }
     }
 
     #[tool(

@@ -232,8 +232,9 @@ enum Command {
     ReadSection {
         #[arg(long)]
         guide: String,
+        /// Optional source id; omit for SOURCE:HEADING or exact section ID.
         #[arg(long)]
-        source: String,
+        source: Option<String>,
         #[arg(long)]
         heading: String,
         #[arg(long, default_value_t = 4000)]
@@ -2155,13 +2156,31 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             offset,
         } => {
             let guide = Guide::load(&workspace, &guide)?;
-            let block_path = folisift_parse::block_path(&guide.dir, &source)?;
-            let layout = folisift_parse::SourceLayout::read_json(&block_path)?;
+            let layouts = read_layouts(&guide.dir.join("data/blocks"))?;
+            if layouts.is_empty() {
+                return Err("no layout blocks found; run `folisift analyze` first".into());
+            }
             let max_chars = max_tokens.map_or(max_chars, |tokens| tokens.saturating_mul(4));
-            let read =
-                folisift_parse::read_section_mode(&layout, &heading, max_chars, offset, &mode)
-                    .ok_or_else(|| format!("section {heading:?} not found in {source}"))?;
-            println!("{}", serde_json::to_string_pretty(&read)?);
+            match folisift_links::read_section_alias(
+                &layouts,
+                &heading,
+                source.as_deref(),
+                max_chars,
+                offset,
+                &mode,
+            ) {
+                Ok(read) => println!("{}", serde_json::to_string_pretty(&read)?),
+                Err(resolution) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "found": false,
+                            "resolution": resolution,
+                        }))?
+                    );
+                    return Err(format!("section {heading:?} is ambiguous or not found").into());
+                }
+            }
         }
         Command::CoverageManifest {
             guide,
@@ -2332,6 +2351,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "model_signature": report.model_signature,
                 "inventory_digest": report.inventory_digest,
                 "label_source": report.label_source,
+                "labeler_version": report.labeler_version,
+                "tokenizer_version": report.tokenizer_version,
+                "stopwords_version": report.stopwords_version,
+                "label_language": report.label_language,
+                "cache_version": report.cache_version,
                 "k": k,
                 "topics": report.topics,
             });
