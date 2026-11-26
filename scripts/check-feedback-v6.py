@@ -120,8 +120,8 @@ def checks() -> dict[str, tuple[str, str]]:
         and has("crates/folisift-render/src/markdown.rs", "allow_page_break")
     )
     rows["A-V6-17"] = probe(
-        has("crates/folisift-parse/src/guide_plan.rs", "review")
-        and has("crates/folisift-mcp/src/lib.rs", "reviewed_at")
+        has("crates/folisift-mcp/src/lib.rs", "guide_plan", "reviewed_at")
+        and has("crates/folisift-cli/src/main.rs", "GuidePlan", "reviewed_at")
     )
     rows["A-V6-18"] = probe(
         has(

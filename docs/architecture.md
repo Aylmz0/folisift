@@ -26,10 +26,10 @@ folisift-cli / mcp            CLI and stdio MCP tools
 
 | Layer | Path | Responsibility |
 |---|---|---|
-| Core | `crates/folisift-core/` | Config/schema, workspace sandbox, scaffold, version. |
-| Parse | `crates/folisift-parse/` | liteparse adapter, inventory, coverage, screenshots, visual candidates/assets, visual-audit validation. |
+| Core | `crates/folisift-core/` | Config/schema, workspace sandbox, scaffold, version, derived `GuidePlan` DTO. |
+| Parse | `crates/folisift-parse/` | liteparse adapter, inventory, coverage, screenshots, visual candidates/assets, visual-audit validation, `GuidePlan` builder, CLI-only OCR sidecar. |
 | Render | `crates/folisift-render/` | Markdown/directives, style registry, Typst world, PDF. |
-| Build | `crates/folisift-build/` | Shared build orchestration and gates for CLI/MCP. |
+| Build | `crates/folisift-build/` | Shared build orchestration, typed gates, restyle invalidation for CLI/MCP. |
 | MCP | `crates/folisift-mcp/` | stdio tools, resources and prompt. |
 | CLI | `crates/folisift-cli/` | `folisift` binary. |
 | Templates | `templates/paper.typ`, `clean.typ`, `revision.typ` | Engine-owned layouts; paper is the legacy parity layout, revision is the exam-revision/organiser layout. |
@@ -112,6 +112,13 @@ surface is in `docs/authoring.md`.
 | `guides/<slug>/data/headings.review.md` | `folisift analyze` | yes; heading/TOC review aid |
 | `guides/<slug>/data/incremental-sections.json` | `folisift build` | no; section-hash report |
 | `guides/<slug>/visual-audit.json` | host author / `visual decision` | yes; low-text and figure decisions |
+| `guides/<slug>/data/visual-audit.seed.json` | `visual_audit --action seed` | no; draft only, never a gate input |
+| `guides/<slug>/data/visual-candidates/<source>.json` | `visual_candidates --write` / MCP | yes; canonical per-source candidates |
+| `guides/<slug>/data/visual-candidates.json` | canonical index rebuild | yes; derived index |
+| `guides/<slug>/data/guide-plan.json` | `guide-plan --action plan` | yes; derived plan snapshot |
+| `guides/<slug>/data/guide-plan.review.json` | `guide-plan --action review` | yes; human source-page selection |
+| `guides/<slug>/data/ocr/` | `visual read --ocr` (CLI only) | **no**; local OCR sidecars |
+| `data/quality-review.json` | human maintainer | yes; release gate, not a build gate |
 | `guides/<slug>/data/crops/` | `visual decision` / `crop-source` | **no**; local source crops |
 | `guides/<slug>/data/figures/` | `visual extract` / `visual decision` | **no**; local native images |
 | `data/cache/` | `folisift analyze` / `read_source` | no; source text cache |

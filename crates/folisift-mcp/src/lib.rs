@@ -301,6 +301,20 @@ pub struct GuidePlanParams {
     pub guide: String,
     /// Optional page target; defaults to the guide target or an estimate.
     pub target_pages: Option<String>,
+    /// plan (default) or review.
+    pub action: Option<String>,
+    /// Review selection file path under the guide directory.
+    pub selection: Option<String>,
+    /// Heading selected for review.
+    pub heading: Option<String>,
+    /// Source-qualified candidate id such as `PD0:s.3`.
+    pub candidate: Option<String>,
+    /// Human reason for the selection.
+    pub reason: Option<String>,
+    /// Human reviewer identity.
+    pub reviewer: Option<String>,
+    /// ISO-8601 review timestamp.
+    pub reviewed_at: Option<String>,
     #[serde(flatten)]
     pub response: OutputOptions,
 }
@@ -3268,7 +3282,7 @@ impl FolisiftServer {
     #[tool(
         description = "Per-section page/word plan and source-page anchors",
         output_schema = rmcp::handler::server::tool::schema_for_output::<serde_json::Value>(),
-        annotations(title = "Guide plan", read_only_hint = true, open_world_hint = false)
+        annotations(title = "Guide plan", read_only_hint = false, open_world_hint = false)
     )]
     async fn guide_plan(
         &self,
@@ -3295,30 +3309,33 @@ impl FolisiftServer {
             .map(|(_, chars)| *chars)
             .sum::<usize>()
             .max(1);
-        let mut page_index =
-            std::collections::BTreeMap::<String, std::collections::BTreeSet<usize>>::new();
-        let mut add_page = |number: &str, page: usize| {
+        let mut page_index = std::collections::BTreeMap::<String, Vec<(String, usize)>>::new();
+        let mut add_page = |number: &str, page: usize, source: &str| {
             let Some(number) = folisift_parse::number_specs(number).into_iter().next() else {
                 return;
             };
             if page > 0 {
-                page_index.entry(number).or_default().insert(page);
+                page_index
+                    .entry(number)
+                    .or_default()
+                    .push((source.to_string(), page));
             }
         };
         for source in &inventory.sources {
+            let id = source.filename.trim_end_matches(".pdf").to_string();
             for section in &source.sections {
-                add_page(&section.number, section.page);
+                add_page(&section.number, section.page, &id);
             }
             for heading in &source.headings {
                 let number = heading_number_key(&heading.heading);
                 if !number.is_empty() {
-                    add_page(&number, heading.page);
+                    add_page(&number, heading.page, &id);
                 }
             }
             for page in &source.page_map {
                 let number = heading_number_key(&page.first_line);
                 if !number.is_empty() {
-                    add_page(&number, page.page);
+                    add_page(&number, page.page, &id);
                 }
             }
         }
@@ -3327,7 +3344,7 @@ impl FolisiftServer {
         {
             for row in &manifest.rows {
                 if let Some(number) = folisift_parse::manifest_row_number(&row.heading) {
-                    add_page(&number, row.page);
+                    add_page(&number, row.page, &row.source);
                 }
             }
         }
@@ -3336,22 +3353,31 @@ impl FolisiftServer {
             .map(|(heading, chars)| {
                 let number = heading_number_key(heading);
                 let numbers = folisift_parse::number_specs(&number);
-                let mut source_pages = numbers
+                let mut refs = numbers
                     .iter()
                     .filter_map(|number| page_index.get(number))
-                    .flat_map(|pages| pages.iter().copied())
+                    .flat_map(|entries| entries.iter().cloned())
                     .collect::<Vec<_>>();
-                source_pages.sort_unstable();
-                source_pages.dedup();
+                refs.sort();
+                refs.dedup();
+                let source_pages = refs.iter().map(|(_, page)| *page).collect::<Vec<_>>();
                 let source_pages_unknown = source_pages.is_empty();
-                let source_page_ranges = if source_pages.len() > 1 {
-                    vec![json!({
-                        "start": source_pages.first().copied().unwrap_or_default(),
-                        "end": source_pages.last().copied().unwrap_or_default(),
-                    })]
-                } else {
-                    Vec::new()
-                };
+                let mut by_source = std::collections::BTreeMap::<String, Vec<usize>>::new();
+                for (source, page) in &refs {
+                    by_source.entry(source.clone()).or_default().push(*page);
+                }
+                let source_page_ranges = by_source
+                    .into_iter()
+                    .map(|(source, mut pages)| {
+                        pages.sort_unstable();
+                        pages.dedup();
+                        json!({"source": source, "start": pages.first().copied().unwrap_or_default(), "end": pages.last().copied().unwrap_or_default()})
+                    })
+                    .collect::<Vec<_>>();
+                let source_page_refs = refs
+                    .iter()
+                    .map(|(source, page)| json!({"source": source, "page": page}))
+                    .collect::<Vec<_>>();
                 let pages = ((*chars as f64 / total_chars as f64) * target_max as f64)
                     .round()
                     .max(1.0) as usize;
@@ -3363,9 +3389,173 @@ impl FolisiftServer {
                     "source_pages": source_pages,
                     "source_page_ranges": source_page_ranges,
                     "source_pages_unknown": source_pages_unknown,
+                    "source_page_refs": source_page_refs,
                 })
             })
             .collect::<Vec<_>>();
+        if params.action.as_deref().unwrap_or("plan") == "review" {
+            let heading = params.heading.clone().unwrap_or_default();
+            let selection = if let Some(path) = &params.selection {
+                let resolved = self
+                    .workspace
+                    .resolve_read(path)
+                    .map_err(|error| error.to_string())?;
+                serde_json::from_slice::<Value>(
+                    &std::fs::read(&resolved).map_err(|error| error.to_string())?,
+                )
+                .map_err(|error| error.to_string())?
+            } else {
+                json!({
+                    "heading": heading,
+                    "candidate": params.candidate,
+                    "reason": params.reason,
+                    "reviewer": params.reviewer,
+                    "reviewed_at": params.reviewed_at,
+                })
+            };
+            let selected_heading = selection["heading"]
+                .as_str()
+                .unwrap_or(&heading)
+                .to_string();
+            let candidate = selection["candidate"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let reason = selection["reason"].as_str().unwrap_or_default().to_string();
+            let reviewer = selection["reviewer"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let reviewed_at = selection["reviewed_at"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let mut candidates = Vec::<Value>::new();
+            if let Some(row) = rows.iter().find(|row| {
+                row["heading"]
+                    .as_str()
+                    .is_some_and(|value| value == selected_heading)
+            }) {
+                for reference in row["source_page_refs"]
+                    .as_array()
+                    .map_or(&[] as &[Value], |values| values)
+                {
+                    let source = reference["source"].as_str().unwrap_or_default();
+                    let page = reference["page"].as_u64().unwrap_or_default();
+                    candidates.push(json!({
+                        "id": format!("{source}:s.{page}"),
+                        "source": source,
+                        "page": page,
+                        "heading": selected_heading,
+                    }));
+                }
+            }
+            for source in &inventory.sources {
+                let id = source.filename.trim_end_matches(".pdf");
+                for item in &source.headings {
+                    if heading_number_key(&item.heading) == heading_number_key(&selected_heading) {
+                        candidates.push(json!({
+                            "id": format!("{id}:s.{}", item.page),
+                            "source": id,
+                            "page": item.page,
+                            "heading": item.heading,
+                        }));
+                    }
+                }
+            }
+            candidates.sort_by(|left, right| {
+                left["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .cmp(right["id"].as_str().unwrap_or_default())
+            });
+            candidates.dedup();
+            candidates.truncate(5);
+            if candidates.is_empty()
+                || candidate.is_empty()
+                || reason.is_empty()
+                || reviewer.is_empty()
+                || reviewed_at.is_empty()
+                || !candidates
+                    .iter()
+                    .any(|item| item["id"].as_str() == Some(candidate.as_str()))
+            {
+                return Ok(tool_result(
+                    json!({
+                        "action": "review",
+                        "insufficient_evidence": candidates.is_empty(),
+                        "candidates": candidates,
+                        "code": "REVIEW_INPUT_REQUIRED",
+                        "next": "pass a real candidate id, reason, reviewer and reviewed_at",
+                    }),
+                    "guide-plan review rejected: insufficient or unprovenanced evidence",
+                ));
+            }
+            let config_bytes =
+                std::fs::read(guide.dir.join("config.json")).map_err(|error| error.to_string())?;
+            let config_digest = blake3::hash(&config_bytes).to_hex().to_string();
+            let review = json!({
+                "schema_version": 1,
+                "guide": guide.slug,
+                "heading": selected_heading,
+                "inventory_digest": inventory_digest(&inventory),
+                "content_digest": blake3::hash(markdown.as_bytes()).to_hex().to_string(),
+                "config_digest": config_digest,
+                "selected": candidates.iter().find(|item| item["id"].as_str() == Some(candidate.as_str())),
+                "reason": reason,
+                "reviewer": reviewer,
+                "reviewed_at": reviewed_at,
+            });
+            let path = self
+                .workspace
+                .resolve_write(guide.dir.join("data/guide-plan.review.json"))
+                .map_err(|error| error.to_string())?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            std::fs::write(
+                &path,
+                serde_json::to_string_pretty(&review).map_err(|error| error.to_string())? + "\n",
+            )
+            .map_err(|error| error.to_string())?;
+            return Ok(tool_result(
+                json!({
+                    "action": "review",
+                    "guide": guide.slug,
+                    "path": path.display().to_string(),
+                    "candidates": candidates,
+                    "selected": candidate,
+                }),
+                format!("guide-plan review persisted for {}", selected_heading),
+            ));
+        }
+        let plan_summary = if params.action.as_deref().unwrap_or("plan") == "review" {
+            None
+        } else {
+            let plan = folisift_parse::guide_plan::build_guide_plan(
+                &guide.slug,
+                &guide.style().structure,
+                &inventory,
+                &markdown,
+                &guide.dir.join("config.json"),
+            )
+            .map_err(|error| error.to_string())?;
+            let path = self
+                .workspace
+                .resolve_write(guide.dir.join("data/guide-plan.json"))
+                .map_err(|error| error.to_string())?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            plan.write(&path).map_err(|error| error.to_string())?;
+            Some(json!({
+                "plan_path": path.display().to_string(),
+                "schema_version": plan.schema_version,
+                "source_scope": plan.source_scope,
+                "source_scope_mode": plan.source_scope_mode,
+                "todos": plan.todos.len(),
+            }))
+        };
         let source_pages_unknown = rows
             .iter()
             .filter(|row| row["source_pages_unknown"] == true)
@@ -3383,6 +3573,7 @@ impl FolisiftServer {
                     "sections": rows,
                     "total_body_chars": total_chars,
                     "source_pages_unknown": source_pages_unknown,
+                    "plan": plan_summary,
                 }),
                 &params.response,
             ),

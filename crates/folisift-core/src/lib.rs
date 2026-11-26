@@ -11,6 +11,7 @@ pub mod diagnostic;
 pub mod error;
 pub mod gates;
 pub mod genre;
+pub mod guide_plan;
 pub mod intent;
 pub mod paths;
 pub mod scaffold;

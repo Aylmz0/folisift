@@ -198,6 +198,23 @@ enum Command {
         #[arg(long, requires = "check")]
         all_gates: bool,
     },
+    /// Plan a guide or persist a source-aware plan review.
+    GuidePlan {
+        #[arg(long)]
+        guide: String,
+        #[arg(long, default_value = "plan")]
+        action: String,
+        #[arg(long)]
+        heading: Option<String>,
+        #[arg(long)]
+        candidate: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        reviewer: Option<String>,
+        #[arg(long)]
+        reviewed_at: Option<String>,
+    },
     /// Per-section page budget with concrete cut/move suggestions.
     Budget {
         #[arg(long)]
@@ -1767,6 +1784,113 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         },
+        Command::GuidePlan {
+            guide,
+            action,
+            heading,
+            candidate,
+            reason,
+            reviewer,
+            reviewed_at,
+        } => {
+            let guide = Guide::load(&workspace, &guide)?;
+            let markdown = std::fs::read_to_string(&guide.content)?;
+            let inventory = if let Some(path) = &guide.inventory {
+                serde_json::from_slice::<folisift_parse::Inventory>(&std::fs::read(path)?)?
+            } else {
+                folisift_parse::analyze_sources(&guide.sources, folisift_parse::LOW_TEXT_THRESHOLD)
+                    .await?
+            };
+            if action == "review" {
+                let heading = heading.unwrap_or_default();
+                let mut candidates = Vec::new();
+                let number = |value: &str| {
+                    value
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches('.')
+                        .to_string()
+                };
+                for source in &inventory.sources {
+                    let id = source.filename.trim_end_matches(".pdf");
+                    for item in &source.headings {
+                        if item.heading == heading || number(&item.heading) == number(&heading) {
+                            candidates.push(json!({
+                                "id": format!("{id}:s.{}", item.page),
+                                "source": id,
+                                "page": item.page,
+                                "heading": item.heading,
+                            }));
+                        }
+                    }
+                }
+                candidates.truncate(5);
+                let selected = candidate.unwrap_or_default();
+                let reason = reason.unwrap_or_default();
+                let reviewer = reviewer.unwrap_or_default();
+                let reviewed_at = reviewed_at.unwrap_or_default();
+                if candidates.is_empty()
+                    || !candidates
+                        .iter()
+                        .any(|item| item["id"].as_str() == Some(selected.as_str()))
+                    || reason.is_empty()
+                    || reviewer.is_empty()
+                    || reviewed_at.is_empty()
+                {
+                    return Err("guide-plan review needs a real candidate, reason, reviewer and reviewed-at".into());
+                }
+                let review = json!({
+                    "schema_version": 1,
+                    "guide": guide.slug,
+                    "heading": heading,
+                    "inventory_digest": folisift_links::inventory_digest(&inventory),
+                    "content_digest": folisift_render::content_hash(&markdown),
+                    "config_digest": folisift_render::content_hash(
+                        &std::fs::read_to_string(guide.dir.join("config.json"))?,
+                    ),
+                    "selected": candidates.iter().find(|item| item["id"].as_str() == Some(selected.as_str())),
+                    "reason": reason,
+                    "reviewer": reviewer,
+                    "reviewed_at": reviewed_at,
+                });
+                let path =
+                    workspace.resolve_write(guide.dir.join("data/guide-plan.review.json"))?;
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&path, serde_json::to_string_pretty(&review)? + "\n")?;
+                println!("{}", serde_json::to_string_pretty(&review)?);
+            } else if action == "plan" {
+                let plan = folisift_parse::guide_plan::build_guide_plan(
+                    &guide.slug,
+                    &guide.style().structure,
+                    &inventory,
+                    &markdown,
+                    &guide.dir.join("config.json"),
+                )?;
+                let path = workspace.resolve_write(guide.dir.join("data/guide-plan.json"))?;
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                plan.write(&path)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "guide": guide.slug,
+                        "plan_path": path.display().to_string(),
+                        "schema_version": plan.schema_version,
+                        "sections": plan.sections,
+                        "todos": plan.todos,
+                        "source_pages": inventory.totals.pages,
+                    }))?
+                );
+            } else {
+                return Err(
+                    format!("unknown guide-plan action {action:?}; use plan or review").into(),
+                );
+            }
+        }
         Command::Budget {
             guide,
             target_pages,
