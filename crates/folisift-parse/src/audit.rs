@@ -1046,6 +1046,43 @@ pub fn audit_pdf_with_config(
                 page.page, page.dest_page
             ));
         }
+        let mut per_page = std::collections::BTreeMap::<usize, usize>::new();
+        for link in &links {
+            *per_page.entry(link.page).or_default() += 1;
+        }
+        let toc_page = per_page
+            .into_iter()
+            .max_by_key(|(page, count)| (*count, usize::MAX - *page))
+            .map(|(page, _)| page);
+        for title in expected {
+            let wanted = compact(title);
+            if wanted.is_empty() {
+                continue;
+            }
+            let anchor = outline.iter().find(|entry| {
+                let have = compact(&entry.title);
+                have.contains(&wanted) || wanted.contains(&have)
+            });
+            let Some(anchor) = anchor else {
+                toc_link_issues.push(format!("TOC entry {title:?} has no destination bookmark"));
+                continue;
+            };
+            let Some(toc_page) = toc_page else {
+                continue;
+            };
+            let destination = anchor
+                .page_index
+                .map_or(1, |index| (index + 1).max(0) as usize);
+            if !links
+                .iter()
+                .any(|link| link.page == toc_page && link.dest_page == destination)
+            {
+                toc_link_issues.push(format!(
+                    "TOC entry {title:?} has no internal link to destination page {destination}"
+                ));
+            }
+        }
+        toc_link_issues.truncate(10);
         "full".to_string()
     } else {
         "partial".to_string()

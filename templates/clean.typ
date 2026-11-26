@@ -194,7 +194,7 @@
   let inset = (left: 0pt, right: 3mm, top: 2.2mm, bottom: 2.2mm)
   layout(size => check_table_rows(
     size,
-    columns: (34mm, 1fr),
+    (34mm, 1fr),
     rows: rows,
     inset: inset,
   ))
