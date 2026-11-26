@@ -57,6 +57,25 @@ qualitative schematics, but it is not a plotting library.
    can plan, seed, apply and review drafts, but only explicit human
    `reviewer`/`reviewed_at`/reason decisions make candidate reviews reviewed.
    Seed never materializes assets or executes D2.
+10. Seed suggestions are evidence-derived, never a uniform placeholder:
+    low-text/text reconstruction produces a `describe` draft, a real or native
+    table produces `native_table`, an exact chart produces `embed_crop` with no
+    invented asset, and a D2 schematic produces `redraw` with no invented
+    asset. Every seed page and candidate review carries `source_digest`,
+    `origin:"seed"` and the correct `candidate_scope` (`page` vs `candidate`);
+    candidate-level evidence (content class, relevance, score, native flag) is
+    retained in the review's extra fields.
+11. Apply and review share one implementation in `folisift-parse::visual_plan`
+    (used by both CLI and MCP). Apply merges seed page entries **and** candidate
+    reviews in a single guide-locked transaction, preserves human-reviewed
+    entries, and never relabels a machine suggestion as `manual`. Drafts whose
+    asset is not materialized stay pending in the seed and cannot become
+    official entries. Stale inventory, scorer version, source digest or
+    expected-set membership rejects apply and review before any write. Review
+    requires an explicit decision, reason, reviewer and RFC3339 time.
+12. `intentional_pages` are page numbers, not source-qualified keys. They
+    exempt that page on every source in the expected set; the workflow never
+    attributes all intentional pages to the first configured source.
 
 ## Consequences
 
