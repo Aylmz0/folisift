@@ -71,6 +71,15 @@ fn parse_scope_mode(markdown: &str) -> Option<SourceScopeMode> {
     }
 }
 
+fn directive_title(line: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=\"");
+    let start = line.find(&prefix)? + prefix.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    let title = rest[..end].trim();
+    (!title.is_empty()).then(|| title.to_string())
+}
+
 fn normalize_title(value: &str) -> String {
     value
         .chars()
@@ -212,6 +221,26 @@ pub fn build_guide_plan(
         });
     }
 
+    // Chapter openers are the expected H1/TOC set. Plan consumers only need
+    // their titles; the directive itself remains a render concern.
+    for line in content.lines() {
+        if line.trim_start().starts_with("::: chapter")
+            && let Some(title) =
+                directive_title(line, "toc").or_else(|| directive_title(line, "title"))
+        {
+            sections.push(PlanSection {
+                id: format!("chapter-{}", normalize_title(&title)),
+                title,
+                level: 1,
+                placement: SectionPlacement::Guide,
+                source: None,
+                source_page_refs: Vec::new(),
+                required_by: Some(structure.to_string()),
+                todo_id: None,
+            });
+        }
+    }
+
     let mut guide_sections = std::collections::BTreeSet::new();
     for line in content.lines() {
         if let Some(title) = line.strip_prefix("## ") {
@@ -229,6 +258,43 @@ pub fn build_guide_plan(
                 });
             }
         }
+    }
+
+    // TODO markers in the guide are part of the plan's work list. They are the
+    // sole authority for pending sections and carry no citation semantics.
+    let mut todo_ids = std::collections::BTreeSet::new();
+    for line in content.lines() {
+        let Some(rest) = line
+            .trim()
+            .strip_prefix("<!-- TODO:")
+            .and_then(|value| value.strip_suffix("-->"))
+        else {
+            continue;
+        };
+        let mut source = None;
+        let mut section = None;
+        let mut page = None;
+        for token in rest.split_whitespace() {
+            if let Some(value) = token.strip_prefix("source=") {
+                source = Some(value.trim().to_string());
+            } else if let Some(value) = token.strip_prefix("section=") {
+                section = Some(value.trim().to_string());
+            } else if let Some(value) = token.strip_prefix("page=") {
+                page = value.trim().parse::<usize>().ok();
+            }
+        }
+        let section = section.unwrap_or_default();
+        let id = format!("todo-{}-{}", source.as_deref().unwrap_or("source"), section);
+        if !todo_ids.insert(id.clone()) {
+            continue;
+        }
+        todos.push(TodoItem {
+            id,
+            section_id: section,
+            source,
+            page,
+            reason: "TODO marker in guide".to_string(),
+        });
     }
 
     let section_map = sections
@@ -284,5 +350,34 @@ mod tests {
     fn semicolon_scope_is_rejected() {
         let md = "---\nsource_scope: \"PD0:1;PD1:2\"\n---\nbody\n";
         assert!(validate_source_scope(md, None).is_err());
+    }
+
+    #[test]
+    fn chapter_directives_become_level_one_plan_sections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("config.json");
+        std::fs::write(&config, "{}").expect("write config");
+        let markdown = "---\ntitle: Test\n---\n::: chapter title=\"Hazırlık\" toc=\"Bölüm 0 — Hazırlık\"\n:::\n\n## 0.1 Giriş\n\nbody\n";
+        let inventory = crate::Inventory {
+            generated_at: "now".to_string(),
+            low_text_threshold: 120,
+            sources: Vec::new(),
+            totals: crate::inventory::Totals {
+                pages: 0,
+                words: 0,
+                low_text_pages: 0,
+            },
+        };
+        let plan = build_guide_plan("demo", "a-g", &inventory, markdown, &config).expect("plan");
+        let chapter = plan
+            .sections
+            .iter()
+            .find(|section| section.level == 1)
+            .expect("chapter section");
+        assert_eq!(chapter.title, "Bölüm 0 — Hazırlık");
+        assert_eq!(
+            chapter.placement,
+            folisift_core::guide_plan::SectionPlacement::Guide
+        );
     }
 }
