@@ -76,6 +76,8 @@ struct RenderConfig {
     table_number: bool,
     table_keep_with_next: bool,
     table_allow_page_break: bool,
+    table_groups: BTreeMap<usize, String>,
+    table_line: usize,
     table_min_space_mm: Option<f32>,
     figure_label: String,
     toc_label: String,
@@ -104,6 +106,8 @@ impl Default for RenderConfig {
             table_number: true,
             table_keep_with_next: false,
             table_allow_page_break: false,
+            table_groups: BTreeMap::new(),
+            table_line: 0,
             table_min_space_mm: None,
             figure_label: "Şekil".to_string(),
             toc_label: "İÇİNDEKİLER".to_string(),
@@ -659,6 +663,20 @@ fn markdown_to_typst_with(markdown: &str, config: &RenderConfig) -> Result<Strin
                         None => None,
                     };
                     table_config.table_kind = attr(&attrs, "kind").map(ToString::to_string);
+                    table_config.table_groups = match attr(&attrs, "groups") {
+                        Some(groups) => parse_table_groups(groups, start_line)?,
+                        None => BTreeMap::new(),
+                    };
+                    table_config.table_line = start_line;
+                    if table_config.table_kind.as_deref() == Some("facts")
+                        && !table_config.table_groups.is_empty()
+                    {
+                        return Err(Error::Markdown {
+                            line: start_line,
+                            message: "table groups are not supported for kind=\"facts\""
+                                .to_string(),
+                        });
+                    }
                     table_config.table_caption = attr(&attrs, "caption").map(ToString::to_string);
                     table_config.table_source = attr(&attrs, "source").map(ToString::to_string);
                     table_config.table_id = match attr(&attrs, "id") {
@@ -829,6 +847,117 @@ fn parse_widths(value: &str, line: usize) -> Result<Vec<String>> {
     Ok(widths)
 }
 
+fn parse_table_groups(value: &str, line: usize) -> Result<BTreeMap<usize, String>> {
+    if value.trim().is_empty() {
+        return Err(Error::Markdown {
+            line,
+            message: "table groups is empty".to_string(),
+        });
+    }
+
+    let mut groups = BTreeMap::new();
+    for entry in split_unescaped(value, ';') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(Error::Markdown {
+                line,
+                message: "table groups contains an empty entry".to_string(),
+            });
+        }
+        let Some(separator) = find_unescaped(entry, '=') else {
+            return Err(Error::Markdown {
+                line,
+                message: format!("table group entry must be INDEX=LABEL: {entry:?}"),
+            });
+        };
+        let index_text = entry[..separator].trim();
+        if index_text.is_empty()
+            || !index_text.bytes().all(|byte| byte.is_ascii_digit())
+            || index_text
+                .parse::<usize>()
+                .ok()
+                .is_none_or(|index| index == 0)
+        {
+            return Err(Error::Markdown {
+                line,
+                message: format!(
+                    "table group index must be a positive 1-based data row without ranges: {index_text:?}"
+                ),
+            });
+        }
+        let index = index_text
+            .parse::<usize>()
+            .expect("validated table group index");
+        let label = entry[separator + 1..].trim();
+        if label.is_empty() {
+            return Err(Error::Markdown {
+                line,
+                message: format!("table group row {index} has an empty label"),
+            });
+        }
+        if find_unescaped(label, '=').is_some() {
+            return Err(Error::Markdown {
+                line,
+                message: format!(
+                    "table group row {index} must escape '=' inside its label as '\\='"
+                ),
+            });
+        }
+        let label = unescape_group_separators(label);
+        if groups.insert(index, label).is_some() {
+            return Err(Error::Markdown {
+                line,
+                message: format!("table group row {index} is duplicated"),
+            });
+        }
+    }
+    Ok(groups)
+}
+
+fn split_unescaped(value: &str, delimiter: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for offset in unescaped_delimiter_offsets(value, delimiter) {
+        parts.push(&value[start..offset]);
+        start = offset + delimiter.len_utf8();
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+fn find_unescaped(value: &str, delimiter: char) -> Option<usize> {
+    unescaped_delimiter_offsets(value, delimiter)
+        .into_iter()
+        .next()
+}
+
+fn unescaped_delimiter_offsets(value: &str, delimiter: char) -> Vec<usize> {
+    let delimiter = delimiter as u32;
+    let mut offsets = Vec::new();
+    let mut chars = value.char_indices().peekable();
+    while let Some((offset, character)) = chars.next() {
+        if character == '\\' && matches!(chars.peek(), Some((_, ';' | '='))) {
+            chars.next();
+        } else if character as u32 == delimiter {
+            offsets.push(offset);
+        }
+    }
+    offsets
+}
+
+fn unescape_group_separators(value: &str) -> String {
+    let mut out = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\\' && matches!(chars.peek().copied(), Some(';' | '=')) {
+            out.push(chars.next().expect("peeked group separator"));
+        } else {
+            out.push(character);
+        }
+    }
+    out
+}
+
 fn lint_markdown(markdown: &str) -> Result<()> {
     let mut fence: Option<String> = None;
     for (index, line) in markdown.lines().enumerate() {
@@ -958,13 +1087,20 @@ fn render_segment(markdown: &str, config: &RenderConfig) -> Result<String> {
     for event in parser {
         renderer.event(event)?;
     }
-    Ok(renderer.finish())
+    renderer.finish()
+}
+
+#[derive(Debug, Clone)]
+enum TableRow {
+    Cells(Vec<String>),
+    Group(String),
 }
 
 #[derive(Default)]
 struct TableState {
     header: Option<Vec<String>>,
-    rows: Vec<Vec<String>>,
+    rows: Vec<TableRow>,
+    data_rows: usize,
     current_row: Vec<String>,
     cell: Option<String>,
     in_header: bool,
@@ -973,11 +1109,6 @@ struct TableState {
 struct ImageState {
     dest: String,
     alt: String,
-}
-
-enum GlossaryRow {
-    Group(String),
-    Cells(Vec<String>),
 }
 
 struct Renderer {
@@ -996,11 +1127,13 @@ struct Renderer {
     table_number: bool,
     table_keep_with_next: bool,
     table_allow_page_break: bool,
+    table_groups: BTreeMap<usize, String>,
+    table_line: usize,
     table_min_space_mm: Option<f32>,
     figure_label: String,
     table_label: String,
     glossary_header: Option<Vec<String>>,
-    glossary_rows: Vec<GlossaryRow>,
+    glossary_rows: Vec<TableRow>,
     glossary_pending_group: Option<String>,
     glossary_heading: Option<String>,
 }
@@ -1023,6 +1156,8 @@ impl Renderer {
             table_number: config.table_number,
             table_keep_with_next: config.table_keep_with_next,
             table_allow_page_break: config.table_allow_page_break,
+            table_groups: config.table_groups.clone(),
+            table_line: config.table_line,
             table_min_space_mm: config.table_min_space_mm,
             figure_label: config.figure_label.clone(),
             table_label: config.table_label.clone(),
@@ -1132,6 +1267,7 @@ impl Renderer {
             }
             Event::End(TagEnd::Table) => {
                 if let Some(table) = self.table.take() {
+                    self.validate_table_groups(&table)?;
                     if self.table_kind.as_deref() == Some("glossary") {
                         self.collect_glossary_table(table);
                     } else {
@@ -1165,7 +1301,12 @@ impl Renderer {
                     if table.in_header {
                         table.header = Some(row);
                     } else {
-                        table.rows.push(row);
+                        let group = self.table_groups.get(&(table.data_rows + 1)).cloned();
+                        if let Some(group) = group {
+                            table.rows.push(TableRow::Group(group));
+                        }
+                        table.rows.push(TableRow::Cells(row));
+                        table.data_rows += 1;
                     }
                 }
             }
@@ -1260,8 +1401,9 @@ impl Renderer {
         Ok(())
     }
 
-    fn finish(mut self) -> String {
+    fn finish(mut self) -> Result<String> {
         if let Some(table) = self.table.take() {
+            self.validate_table_groups(&table)?;
             if self.table_kind.as_deref() == Some("glossary") {
                 self.collect_glossary_table(table);
             } else {
@@ -1271,7 +1413,7 @@ impl Renderer {
         if self.table_kind.as_deref() == Some("glossary") && !self.glossary_rows.is_empty() {
             self.out.push_str(&self.glossary_typst());
         }
-        self.out
+        Ok(self.out)
     }
 
     fn push(&mut self, value: &str) {
@@ -1319,16 +1461,47 @@ impl Renderer {
         }
     }
 
+    fn validate_table_groups(&self, table: &TableState) -> Result<()> {
+        for index in self.table_groups.keys() {
+            if *index > table.data_rows {
+                return Err(Error::Markdown {
+                    line: self.table_line,
+                    message: format!(
+                        "E_TABLE_GROUPS: group index {index} is out of range for {} data rows",
+                        table.data_rows
+                    ),
+                });
+            }
+        }
+
+        let mut data_index = 0usize;
+        for (row_index, row) in table.rows.iter().enumerate() {
+            match row {
+                TableRow::Cells(_) => data_index += 1,
+                TableRow::Group(_) => {
+                    if !matches!(table.rows.get(row_index + 1), Some(TableRow::Cells(_))) {
+                        return Err(Error::Markdown {
+                            line: self.table_line,
+                            message: format!(
+                                "E_TABLE_GROUPS: group row {} must be followed by at least one data row",
+                                data_index + 1
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn collect_glossary_table(&mut self, table: TableState) {
         if self.glossary_header.is_none() {
             self.glossary_header = table.header;
         }
         if let Some(group) = self.glossary_pending_group.take() {
-            self.glossary_rows.push(GlossaryRow::Group(group));
+            self.glossary_rows.push(TableRow::Group(group));
         }
-        for row in table.rows {
-            self.glossary_rows.push(GlossaryRow::Cells(row));
-        }
+        self.glossary_rows.extend(table.rows);
     }
 
     fn glossary_typst(&self) -> String {
@@ -1340,8 +1513,8 @@ impl Renderer {
                 self.glossary_rows
                     .iter()
                     .filter_map(|row| match row {
-                        GlossaryRow::Cells(cells) => Some(cells.len()),
-                        GlossaryRow::Group(_) => None,
+                        TableRow::Cells(cells) => Some(cells.len()),
+                        TableRow::Group(_) => None,
                     })
                     .max()
                     .unwrap_or(4),
@@ -1361,10 +1534,10 @@ impl Renderer {
             .glossary_rows
             .iter()
             .map(|row| match row {
-                GlossaryRow::Group(group) => format!(
+                TableRow::Group(group) => format!(
                     "table.cell(colspan: {columns}, fill: sage.lighten(88%))[#glossary_row[{group}]]"
                 ),
-                GlossaryRow::Cells(cells) => (0..columns)
+                TableRow::Cells(cells) => (0..columns)
                     .map(|index| format!("[{}]", cells.get(index).map_or("", String::as_str)))
                     .collect::<Vec<_>>()
                     .join(", "),
@@ -1383,7 +1556,8 @@ impl Renderer {
         let facts = self.table_kind.as_deref() == Some("facts");
         let glossary = self.table_kind.as_deref() == Some("glossary");
         if facts {
-            self.out.push_str(&facts_typst(&rows));
+            self.out
+                .push_str(&facts_typst(&rows, self.table_allow_page_break));
             if let Some(id) = &self.table_id {
                 self.out.push_str(&format!(" <{id}>"));
             }
@@ -1443,7 +1617,7 @@ fn figure_parts(alt: &str) -> (Option<String>, String) {
 #[allow(clippy::too_many_arguments)]
 fn table_typst(
     header: &[String],
-    rows: &[Vec<String>],
+    rows: &[TableRow],
     widths: Option<&[String]>,
     caption: Option<&str>,
     source: Option<&str>,
@@ -1457,8 +1631,27 @@ fn table_typst(
 ) -> String {
     let columns = header
         .len()
-        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(
+            rows.iter()
+                .filter_map(|row| match row {
+                    TableRow::Cells(cells) => Some(cells.len()),
+                    TableRow::Group(_) => None,
+                })
+                .max()
+                .unwrap_or(0),
+        )
         .max(1);
+    let mut data_index = 0usize;
+    let group_rows = rows
+        .iter()
+        .filter_map(|row| match row {
+            TableRow::Cells(_) => {
+                data_index += 1;
+                None
+            }
+            TableRow::Group(_) => Some(data_index + 1),
+        })
+        .collect::<Vec<_>>();
     let mut out = String::from("#data_table(\n");
     out.push_str(&format!("  columns: {columns},\n"));
     let glossary_widths = [
@@ -1481,21 +1674,39 @@ fn table_typst(
     if glossary {
         out.push_str("  compact: true,\n");
     }
+    if allow_page_break {
+        out.push_str("  allow_page_break: true,\n");
+    }
+    if !group_rows.is_empty() {
+        out.push_str(&format!(
+            "  group_rows: {},\n",
+            array_literal(
+                group_rows
+                    .into_iter()
+                    .map(|index| index.to_string())
+                    .collect()
+            )
+        ));
+    }
     let header_cells = header.iter().map(|cell| format!("[{cell}]")).collect();
     out.push_str(&format!("  header: {},\n", array_literal(header_cells)));
     let row_literals = rows
         .iter()
-        .map(|row| {
-            array_literal(
+        .map(|row| match row {
+            TableRow::Cells(cells) => array_literal(
                 (0..columns)
-                    .map(|index| format!("[{}]", row.get(index).map_or("", String::as_str)))
+                    .map(|index| format!("[{}]", cells.get(index).map_or("", String::as_str)))
                     .collect(),
-            )
+            ),
+            TableRow::Group(label) => array_literal(vec![format!(
+                "table.cell(colspan: {columns}, fill: sage.lighten(88%))[#glossary_row[#text({})]]",
+                typst_string(label)
+            )]),
         })
         .collect();
     out.push_str(&format!("  rows: {},\n", array_literal(row_literals)));
     out.push(')');
-    let body = if caption.is_some() || source.is_some() {
+    let body = if caption.is_some() || source.is_some() || allow_page_break {
         let caption = caption.map_or_else(|| "none".to_string(), typst_string);
         let source = source.map_or_else(|| "none".to_string(), typst_string);
         format!(
@@ -1528,17 +1739,23 @@ fn validate_table_id(id: &str, line: usize) -> Result<String> {
     Ok(id.to_string())
 }
 
-fn facts_typst(rows: &[Vec<String>]) -> String {
+fn facts_typst(rows: &[TableRow], allow_page_break: bool) -> String {
     let row_literals = rows
         .iter()
-        .map(|row| {
-            array_literal(vec![
-                format!("[{}]", row.first().map_or("", String::as_str)),
-                format!("[{}]", row.get(1).map_or("", String::as_str)),
-            ])
+        .filter_map(|row| match row {
+            TableRow::Cells(cells) => Some(array_literal(vec![
+                format!("[{}]", cells.first().map_or("", String::as_str)),
+                format!("[{}]", cells.get(1).map_or("", String::as_str)),
+            ])),
+            TableRow::Group(_) => None,
         })
         .collect();
-    format!("#facts_table({})", array_literal(row_literals))
+    let pagination = if allow_page_break {
+        ", allow_page_break: true"
+    } else {
+        ""
+    };
+    format!("#facts_table({}{pagination})", array_literal(row_literals))
 }
 
 fn array_literal(items: Vec<String>) -> String {

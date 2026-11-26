@@ -192,8 +192,13 @@ def main() -> int:
             }
         )
     command_checks = cargo_checks()
-    tracked = run(["git", "ls-files", "sources/*.pdf"])
-    source_violation = tracked[0] and bool(tracked[1].strip())
+    tracked = subprocess.run(
+        ["git", "ls-files", "sources/*.pdf"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    source_violation = tracked.returncode == 0 and bool(tracked.stdout.strip())
     report = {
         "schema_version": 1,
         "staging": staging,

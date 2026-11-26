@@ -115,7 +115,34 @@
 ]
 
 // ---- tables -------------------------------------------------------------
-#let data_table(columns: 1, header: (), rows: (), widths: none, compact: false) = {
+#let check_table_rows(size, columns, header: (), rows: (), group_rows: (), inset: 0pt) = {
+  let header-height = if header.len() == 0 { 0pt } else {
+    measure(width: size.width, table(columns: columns, inset: inset, ..header)).height
+  }
+  assert(
+    header-height <= size.height,
+    message: "E_TABLE_ROW_OVERFLOW: table header exceeds the printable page area",
+  )
+  let heights = rows.map(row => measure(
+    width: size.width,
+    table(columns: columns, inset: inset, ..row),
+  ).height)
+  for (index, height) in heights.enumerate() {
+    assert(
+      header-height + height <= size.height,
+      message: "E_TABLE_ROW_OVERFLOW: table data row \(index + 1) plus any repeated header exceeds the printable page area",
+    )
+  }
+  for group-row in group_rows {
+    let pair-height = heights.at(group-row - 1) + heights.at(group-row)
+    assert(
+      header-height + pair-height <= size.height,
+      message: "E_TABLE_ROW_OVERFLOW: table group row \(group-row) and its following data row exceed the printable page area",
+    )
+  }
+}
+
+#let data_table(columns: 1, header: (), rows: (), widths: none, compact: false, allow_page_break: false, group_rows: ()) = {
   let cols = if widths == none or widths.len() == 0 { columns } else { widths }
   let body = rows.flatten()
   let cells = if header.len() > 0 {
@@ -124,13 +151,22 @@
       size: __LABEL_SIZE__,
       weight: "semibold",
       tracking: 0.09em,
-    )[#ui_upper(cell)])), ..body)
+    )[#ui_upper(cell)]), repeat: true), ..body)
   } else {
     body
   }
-  block(breakable: compact, above: if compact { 2mm } else { 3mm }, below: if compact { 2.5mm } else { 4mm })[
-    #set text(size: if compact { __TABLE_SIZE__ * 0.84 } else { __TABLE_SIZE__ })
-    #set par(leading: if compact { 0.40em } else { 0.55em }, spacing: 0pt, justify: false)
+  let inset = if compact { (x: 1.5mm, y: 0.75mm) } else { (x: 1.5mm, y: 2.2mm) }
+  set text(size: if compact { __TABLE_SIZE__ * 0.84 } else { __TABLE_SIZE__ })
+  set par(leading: if compact { 0.40em } else { 0.55em }, spacing: 0pt, justify: false)
+  layout(size => check_table_rows(
+    size,
+    cols,
+    header: header,
+    rows: rows,
+    group_rows: group_rows,
+    inset: inset,
+  ))
+  block(breakable: compact or allow_page_break, above: if compact { 2mm } else { 3mm }, below: if compact { 2.5mm } else { 4mm })[
     #table(
       columns: cols,
       stroke: (x, y) => if y == 0 {
@@ -147,7 +183,7 @@
       } else {
         none
       },
-      inset: if compact { (x: 1.5mm, y: 0.75mm) } else { (x: 1.5mm, y: 2.2mm) },
+      inset: inset,
       ..cells,
     )
   ]
@@ -179,7 +215,7 @@
       size: __LABEL_SIZE__,
       weight: "semibold",
       tracking: 0.09em,
-    )[#ui_upper(cell)])),)
+    )[#ui_upper(cell)]), repeat: true),)
   } else {
     ()
   }
@@ -207,25 +243,34 @@
   ]
 }
 
-#let facts_table(rows) = block(breakable: false, above: 4mm, below: 5mm)[
-  #set text(size: __BOX_SIZE__)
-  #table(
+#let facts_table(rows, allow_page_break: false) = {
+  set text(size: __BOX_SIZE__)
+  let inset = (left: 0pt, right: 3mm, top: 2.2mm, bottom: 2.2mm)
+  layout(size => check_table_rows(
+    size,
     columns: (34mm, 1fr),
-    stroke: (x, y) => if y < rows.len() { (top: 0.5pt + linen) } else { none },
-    inset: (left: 0pt, right: 3mm, top: 2.2mm, bottom: 2.2mm),
-    ..rows
-      .map(row => (
-        text(
-          font: "Inter",
-          size: __SMALL_SIZE__,
-          tracking: 0.1em,
-          fill: brick,
-        )[#ui_upper(row.at(0))],
-        row.at(1),
-      ))
-      .flatten(),
-  )
-]
+    rows: rows,
+    inset: inset,
+  ))
+  block(breakable: allow_page_break, above: 4mm, below: 5mm)[
+    #table(
+      columns: (34mm, 1fr),
+      stroke: (x, y) => if y < rows.len() { (top: 0.5pt + linen) } else { none },
+      inset: inset,
+      ..rows
+        .map(row => (
+          text(
+            font: "Inter",
+            size: __SMALL_SIZE__,
+            tracking: 0.1em,
+            fill: brick,
+          )[#ui_upper(row.at(0))],
+          row.at(1),
+        ))
+        .flatten(),
+    )
+  ]
+}
 
 // ---- boxes --------------------------------------------------------------
 #let labelled_box(
