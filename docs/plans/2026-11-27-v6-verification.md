@@ -30,6 +30,37 @@ Date: 2026-11-27. Baseline: v0.24.0 / schema 19 / 41 tools.
   staging task with a writable copy and human sign-off. No 10/10 score is
   claimed.
 
+## Independent review follow-up
+
+A second read-only review found real gaps after the first close-out. These were
+closed with fresh subagents on `opencode-go/hy4-flash-free`:
+
+- declaration scope mode separated from page-citation coverage; zero citations
+  still fails, uncited pages are allowed in declaration mode, and
+  `scope_declaration_passed` is reported separately;
+- TODO markers replace placeholder prose and invented citations;
+  `count_body_chars` ignores HTML comments and reports `todo_sections`;
+- `prepare_guide` writes the derived plan and an empty schema-1 visual audit,
+  preserves host content on repeats and reports staleness;
+- digest-matching plans supply build expectations; stale/absent plans use the
+  legacy behavior with an advisory;
+- visual seed decisions are evidence-derived, apply preserves `seed` origin,
+  stale digests reject apply/review and candidate reviews merge in one locked
+  transaction;
+- `fast` MCP profile now reports 14 tools and every profile has an exact
+  inventory test;
+- guide-plan review rejects stale digests on both hosts;
+- TOC audit validates each expected entry's destination on the TOC page and
+  all style templates use a consistent positional `columns` argument;
+- harness runs a real targeted test per portable row and backup/restore covers
+  `data/cache`.
+
+Remaining known limitations: `intentional_pages` is still `Vec<usize>` rather
+than source-qualified `PageKey` objects, page-entry-only visual review is not
+implemented, and no advisory embedding similarity is computed when a model is
+available (the field is explicitly `unavailable`). These are documented
+deviations, not silent claims of full coverage.
+
 ## Release contract
 
 Final workspace version is `0.27.0`; MCP schema is 22 with 43 tools. The three

@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 BEHAVIORAL = {
     "A-V6-01": ("folisift-parse", "guide_plan::tests"),
     "A-V6-03": ("folisift-parse", "ocr::tests"),
+    "A-V6-05": ("folisift-parse", "visual_plan::tests"),
     "A-V6-06": ("folisift-parse", "visual_candidates::tests"),
     "A-V6-07": ("folisift-build", "restyle::tests"),
     "A-V6-08": ("folisift-render", "diagram::tests"),
