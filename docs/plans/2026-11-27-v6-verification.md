@@ -53,7 +53,9 @@ closed with fresh subagents on `opencode-go/hy4-flash-free`:
 - TOC audit validates each expected entry's destination on the TOC page and
   all style templates use a consistent positional `columns` argument;
 - harness runs a real targeted test per portable row and backup/restore covers
-  `data/cache`.
+  `data/cache`;
+- CLI/MCP candidate writes now use canonical per-source files under a
+  guide/source lock, with an explicit derived-index rebuild command.
 
 Remaining known limitations: `intentional_pages` is still `Vec<usize>` rather
 than source-qualified `PageKey` objects, page-entry-only visual review is not
