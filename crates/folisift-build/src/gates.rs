@@ -131,6 +131,7 @@ impl GateReport {
     pub fn complete_missing(&mut self) {
         for name in [
             "grammar",
+            "content-pua",
             "rendered-artifact",
             "page-budget",
             "config",
@@ -175,7 +176,7 @@ mod tests {
         let mut report = GateReport::new();
         report.push(GateResult::blocked("visual", "inventory"));
         report.complete_missing();
-        assert_eq!(report.gates.len(), 7);
+        assert_eq!(report.gates.len(), 8);
         assert_eq!(report.gates[0].status, GateStatus::Blocked);
         assert!(
             report

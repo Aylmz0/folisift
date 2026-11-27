@@ -434,6 +434,22 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
                 &mut staged
             );
         }
+        let pua = folisift_core::Diagnostic::lint_pua_and_controls(&markdown);
+        if !pua.is_empty() {
+            gate_failure!(
+                &mut gate_report,
+                request,
+                "content-pua",
+                pua.iter()
+                    .take(8)
+                    .map(|diagnostic| diagnostic.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                &mut staged
+            );
+        } else {
+            gate_report.push(gates::GateResult::pass("content-pua"));
+        }
         let mut audit_config = audit_config_for(workspace, &style)?;
         apply_audit_policy(&mut audit_config.options, &guide);
         let expected_h1 = if expectations.fresh && !expectations.expected_h1.is_empty() {

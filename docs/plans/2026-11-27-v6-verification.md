@@ -61,6 +61,12 @@ implemented, and no advisory embedding similarity is computed when a model is
 available (the field is explicitly `unavailable`). These are documented
 deviations, not silent claims of full coverage.
 
+The font-program probe resolves all observed PUA occurrences in `pd1` and
+`pd3`, but 16/494 `pd4` occurrences remain `font-program=unresolved`. They stay
+visible as markers; normalized layouts contain no raw PUA. Full WP0.6a
+completion is not claimed. `Diagnostic::lint_pua_and_controls` is wired into
+`build --check` as the `content-pua` gate.
+
 ## Release contract
 
 Final workspace version is `0.27.0`; MCP schema is 22 with 43 tools. The three
