@@ -2852,17 +2852,20 @@ impl FolisiftServer {
         )
         .await
         .map_err(|error| error.to_string())?;
+        let mut write_reports = Vec::new();
         if params.write.unwrap_or(false) {
             let Some(slug) = params.guide.as_deref() else {
                 return Err("visual candidates --write needs guide".to_string());
             };
             let guide = Guide::load(&self.workspace, slug).map_err(|error| error.to_string())?;
-            let path = guide.dir.join("data/visual-candidates.json");
-            let mut manifest = folisift_parse::CandidateManifest::read(&path)
-                .unwrap_or_else(|_| folisift_parse::CandidateManifest::new());
-            manifest.scorer_version = folisift_parse::VISUAL_SCORER_VERSION;
-            manifest.upsert_source(&report);
-            manifest.write(&path).map_err(|error| error.to_string())?;
+            let write_report = folisift_parse::CandidateManifest::write_source(&guide.dir, &report)
+                .map_err(|error| error.to_string())?;
+            write_reports.push(json!({
+                "canonical_path": write_report.canonical_path,
+                "index_path": write_report.index_path,
+                "imported_sources": write_report.imported_sources,
+                "quarantined_index": write_report.quarantined_index,
+            }));
         }
         let mut options = params.response.clone();
         if options.detail.as_deref().unwrap_or("summary") == "summary"
@@ -2874,7 +2877,10 @@ impl FolisiftServer {
         }
         options.detail = Some("full".to_string());
         Ok(Json(shape_response(
-            serde_json::to_value(report).map_err(|error| error.to_string())?,
+            json!({
+                "report": serde_json::to_value(report).map_err(|error| error.to_string())?,
+                "write_reports": write_reports,
+            }),
             &options,
         )))
     }

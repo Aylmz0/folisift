@@ -540,6 +540,11 @@ enum VisualCommand {
         #[arg(long)]
         reviewed_at: Option<String>,
     },
+    /// Rebuild the derived candidate index from canonical source files.
+    RebuildIndex {
+        #[arg(long)]
+        guide: String,
+    },
     /// Rank visual candidates for one source.
     Candidates {
         /// Optional guide slug; used as a label and for source lookup.
@@ -2101,6 +2106,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Command::Visual { command } => match command {
+            VisualCommand::RebuildIndex { guide } => {
+                let guide = Guide::load(&workspace, &guide)?;
+                let report = folisift_parse::CandidateManifest::rebuild_index(&guide.dir)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "index_path": report.index_path,
+                        "sources": report.sources,
+                        "candidates": report.candidates,
+                        "imported_sources": report.imported_sources,
+                        "quarantined_index": report.quarantined_index,
+                    }))?
+                );
+            }
             VisualCommand::Audit {
                 guide,
                 action,
@@ -2272,12 +2291,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         return Err("visual candidates --write needs guide".into());
                     };
                     let guide = Guide::load(&workspace, &slug)?;
-                    let path = guide.dir.join("data/visual-candidates.json");
-                    let mut manifest = folisift_parse::CandidateManifest::read(&path)
-                        .unwrap_or_else(|_| folisift_parse::CandidateManifest::new());
-                    manifest.scorer_version = folisift_parse::VISUAL_SCORER_VERSION;
-                    manifest.upsert_source(&report);
-                    manifest.write(&path)?;
+                    let write_report =
+                        folisift_parse::CandidateManifest::write_source(&guide.dir, &report)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "canonical_path": write_report.canonical_path,
+                            "index_path": write_report.index_path,
+                            "imported_sources": write_report.imported_sources,
+                            "quarantined_index": write_report.quarantined_index,
+                        }))?
+                    );
                 }
                 if detail == "summary" && report.candidates.len() > 5 {
                     report.candidates.truncate(5);
