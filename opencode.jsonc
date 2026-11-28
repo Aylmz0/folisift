@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "lsp": {
+    "rust-lsp": {
+      "command": ["/home/yilmaz/.cargo/bin/rust-analyzer"],
+      "extensions": [".rs"],
+      "initialization": {
+        "check": {
+          "allTargets": true
+        },
+        "linkedProjects": ["Cargo.toml"]
+      }
+    }
+  }
+}
