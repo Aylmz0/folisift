@@ -1,0 +1,21 @@
+workspace = "projects"
+project = "folisift"
+drop_subagent_captures = "true"
+
+[capture]
+ignore_paths = ["AGENTS.md", "CLAUDE.md", "README.md", "docs/**", "graphify-out/**", ".env", "**/.env", "secrets/**"]
+
+[briefing]
+inject_on_session_start = "true"
+max_chars = 2000
+inject_on_subagent_start = "false"
+
+[profile]
+contribute = true
+consume = true
+
+[handoff]
+deliver_on_session_start = true
+
+[recovery]
+deliver_on_session_start = true
