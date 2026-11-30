@@ -3805,6 +3805,8 @@ impl FolisiftServer {
                 );
             }
         }
+        let semantic_model = find_model_dir(self.workspace.root())
+            .and_then(|dir| Model2VecEmbedder::load(&dir).ok());
         let max = params.max_claims.unwrap_or(40).clamp(1, 200);
         let rows = report
             .claims
@@ -3816,10 +3818,17 @@ impl FolisiftServer {
                     let start_page = reference.page;
                     let end_page = reference.end_page.unwrap_or(start_page).max(start_page);
                     for page in start_page..=end_page.min(start_page.saturating_add(19)) {
-                        let verification = pages
+                        let mut verification = pages
                             .get(&reference.source)
                             .and_then(|pages| pages.get(&page))
                             .and_then(|text| verify_claim(text, &claim.text));
+                        if let (Some(model), Some(value)) = (&semantic_model, verification.as_mut())
+                            && let Some(snippet) = value.snippet.clone()
+                            && let Some(similarity) = advisory_similarity(model, &claim.text, &snippet)
+                        {
+                            value.semantic = "model2vec".to_string();
+                            value.semantic_similarity = Some(similarity);
+                        }
                         reference_rows.push(json!({
                             "source": reference.source,
                             "page": page,
@@ -3833,6 +3842,7 @@ impl FolisiftServer {
                             "lexical_support": verification.as_ref().is_some_and(|value| value.lexical_support),
                             "numeric_conflict": verification.as_ref().is_some_and(|value| value.numeric_conflict),
                             "semantic": verification.as_ref().map_or("unavailable".to_string(), |value| value.semantic.clone()),
+                            "semantic_similarity": verification.as_ref().and_then(|value| value.semantic_similarity),
                         }));
                     }
                 }
@@ -5654,6 +5664,7 @@ struct ClaimVerification {
     lexical_support: bool,
     numeric_conflict: bool,
     semantic: String,
+    semantic_similarity: Option<f64>,
 }
 
 fn verification_rank(row: &Value) -> (u8, u8, usize) {
@@ -5681,6 +5692,7 @@ fn verify_claim(text: &str, claim: &str) -> Option<ClaimVerification> {
             lexical_support: false,
             numeric_conflict: false,
             semantic: "unavailable".to_string(),
+            semantic_similarity: None,
         });
     }
     let numeric_claim = numeric_tokens(claim);
@@ -5717,6 +5729,7 @@ fn verify_claim(text: &str, claim: &str) -> Option<ClaimVerification> {
             lexical_support: false,
             numeric_conflict: false,
             semantic: "unavailable".to_string(),
+            semantic_similarity: None,
         });
     };
     let lexical_recall = match_terms.len() as f64 / terms.len() as f64;
@@ -5750,7 +5763,39 @@ fn verify_claim(text: &str, claim: &str) -> Option<ClaimVerification> {
         lexical_support,
         numeric_conflict,
         semantic: "unavailable".to_string(),
+        semantic_similarity: None,
     })
+}
+
+fn advisory_similarity(model: &Model2VecEmbedder, claim: &str, snippet: &str) -> Option<f64> {
+    let vectors = model
+        .embed(&[claim.to_string(), snippet.to_string()])
+        .ok()?;
+    let left = vectors.first()?;
+    let right = vectors.get(1)?;
+    if left.len() != right.len() || left.is_empty() {
+        return None;
+    }
+    let dot = left
+        .iter()
+        .zip(right)
+        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+        .sum::<f64>();
+    let left_norm = left
+        .iter()
+        .map(|value| f64::from(*value).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let right_norm = right
+        .iter()
+        .map(|value| f64::from(*value).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    if left_norm == 0.0 || right_norm == 0.0 {
+        None
+    } else {
+        Some((dot / (left_norm * right_norm)).clamp(-1.0, 1.0))
+    }
 }
 
 fn header_or_footer_line(line: &str) -> bool {

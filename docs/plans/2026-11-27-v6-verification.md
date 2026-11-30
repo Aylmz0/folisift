@@ -58,10 +58,10 @@ closed with fresh subagents on `opencode-go/hy4-flash-free`:
   guide/source lock, with an explicit derived-index rebuild command.
 
 Remaining known limitations: `intentional_pages` is still `Vec<usize>` rather
-than source-qualified `PageKey` objects, page-entry-only visual review is not
-implemented, and no advisory embedding similarity is computed when a model is
-available (the field is explicitly `unavailable`). These are documented
-deviations, not silent claims of full coverage.
+than source-qualified `PageKey` objects. These are documented deviations, not
+silent claims of full coverage. Semantic similarity is computed only when the
+bundled local Model2Vec model is available; otherwise the field is explicitly
+`unavailable` and never changes `verified`.
 
 The font-program probe resolves all observed PUA occurrences in `pd1` and
 `pd3`, but 16/494 `pd4` occurrences remain `font-program=unresolved`. They stay
