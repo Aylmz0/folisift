@@ -531,6 +531,9 @@ enum VisualCommand {
         action: String,
         #[arg(long)]
         candidate: Option<String>,
+        /// Source-qualified page key such as PD0:12 for page-entry review.
+        #[arg(long)]
+        page_key: Option<String>,
         #[arg(long)]
         decision: Option<String>,
         #[arg(long)]
@@ -2124,6 +2127,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 guide,
                 action,
                 candidate,
+                page_key,
                 decision,
                 reason,
                 reviewer,
@@ -2203,34 +2207,43 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                     "review" => {
-                        let id = candidate.unwrap_or_default();
+                        let candidate_id = candidate.unwrap_or_default();
+                        let page_key = page_key.unwrap_or_default();
                         let decision_value = decision.unwrap_or_default();
                         let reason_value = reason.unwrap_or_default();
                         let reviewer_value = reviewer.unwrap_or_default();
                         let reviewed_at_value = reviewed_at.unwrap_or_default();
-                        if id.is_empty()
+                        if (candidate_id.is_empty() && page_key.is_empty())
                             || decision_value.is_empty()
                             || reason_value.is_empty()
                             || reviewer_value.is_empty()
                             || reviewed_at_value.is_empty()
                         {
                             return Err(
-                                "visual review needs candidate, decision, reason, reviewer and reviewed-at"
+                                "visual review needs --candidate or --page-key, decision, reason, reviewer and reviewed-at"
                                     .into(),
                             );
                         }
-                        let existing = folisift_parse::VisualAudit::load(&official_path)?
-                            .candidate_reviews
-                            .into_iter()
-                            .find(|item| item.candidate_id == id)
-                            .ok_or("candidate not found in visual audit")?;
-                        let item = json!({
-                            "source": existing.source,
-                            "page": existing.page,
-                            "candidate_id": id,
-                            "decision": decision_value,
-                            "reason": reason_value,
-                        });
+                        let item = if !candidate_id.is_empty() {
+                            let existing = folisift_parse::VisualAudit::load(&official_path)?
+                                .candidate_reviews
+                                .into_iter()
+                                .find(|item| item.candidate_id == candidate_id)
+                                .ok_or("candidate not found in visual audit")?;
+                            json!({
+                                "source": existing.source,
+                                "page": existing.page,
+                                "candidate_id": candidate_id,
+                                "decision": decision_value,
+                                "reason": reason_value,
+                            })
+                        } else {
+                            json!({
+                                "page_key": page_key,
+                                "decision": decision_value,
+                                "reason": reason_value,
+                            })
+                        };
                         let outcome = folisift_parse::review_visual_candidates(
                             &official_path,
                             &[item],

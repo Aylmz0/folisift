@@ -151,7 +151,8 @@ pub struct CandidateReview {
 pub struct ReviewUpdate {
     pub source: String,
     pub page: usize,
-    pub candidate_id: String,
+    /// `None` targets the page entry; `Some` targets one candidate review.
+    pub candidate_id: Option<String>,
     pub decision: String,
     pub reason: String,
     pub reviewed_by: String,
@@ -980,18 +981,41 @@ impl VisualAudit {
         let mut audit = loaded.audit;
         let mut applied = 0usize;
         for update in updates {
-            if let Some(review) = audit.candidate_reviews.iter_mut().find(|review| {
-                review.source == update.source
-                    && review.page == update.page
-                    && review.candidate_id == update.candidate_id
-            }) {
-                review.decision = Some(update.decision.clone());
-                review.reason = update.reason.clone();
-                review.reviewed = true;
-                review.review_status = "reviewed".to_string();
-                review.reviewed_by = Some(update.reviewed_by.clone());
-                review.reviewed_at = Some(update.reviewed_at.clone());
-                applied += 1;
+            match &update.candidate_id {
+                Some(candidate_id) => {
+                    if let Some(review) = audit.candidate_reviews.iter_mut().find(|review| {
+                        review.source == update.source
+                            && review.page == update.page
+                            && &review.candidate_id == candidate_id
+                    }) {
+                        review.decision = Some(update.decision.clone());
+                        review.reason = update.reason.clone();
+                        review.reviewed = true;
+                        review.review_status = "reviewed".to_string();
+                        review.reviewed_by = Some(update.reviewed_by.clone());
+                        review.reviewed_at = Some(update.reviewed_at.clone());
+                        applied += 1;
+                    }
+                }
+                None => {
+                    if let Some(entry) = audit
+                        .source_pages
+                        .iter_mut()
+                        .find(|entry| entry.source == update.source && entry.page == update.page)
+                    {
+                        entry.decision = update.decision.clone();
+                        entry.reason = Some(update.reason.clone());
+                        entry.set_provenance(
+                            "manual",
+                            true,
+                            "reviewed",
+                            Some(&update.reviewed_by),
+                            Some(&update.reviewed_at),
+                            "page",
+                        );
+                        applied += 1;
+                    }
+                }
             }
         }
         audit.normalize_provenance();

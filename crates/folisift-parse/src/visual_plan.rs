@@ -441,10 +441,13 @@ impl ReviewOutcome {
 
 /// Convert a review item from CLI/MCP input into a typed update.
 pub fn review_update(item: &Value, reviewer: &str, reviewed_at: &str) -> Option<ReviewUpdate> {
-    let candidate_id = item["candidate_id"].as_str().unwrap_or_default();
+    let candidate_id = item["candidate_id"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
     let decision = item["decision"].as_str().unwrap_or_default();
     let reason = item["reason"].as_str().unwrap_or_default();
-    if candidate_id.is_empty() || decision.is_empty() || reason.is_empty() {
+    if decision.is_empty() || reason.is_empty() {
         return None;
     }
     let key = item["page_key"].as_str().unwrap_or_default();
@@ -463,7 +466,7 @@ pub fn review_update(item: &Value, reviewer: &str, reviewed_at: &str) -> Option<
     Some(ReviewUpdate {
         source: source.to_string(),
         page,
-        candidate_id: candidate_id.to_string(),
+        candidate_id,
         decision: decision.to_string(),
         reason: reason.to_string(),
         reviewed_by: reviewer.to_string(),
@@ -497,7 +500,7 @@ pub fn review_candidates(
         .collect::<Vec<_>>();
     if updates.len() != items.len() {
         issues.push(
-            "every review item needs source/page, candidate_id, decision and reason".to_string(),
+            "every review item needs source/page, decision and reason; candidate_id is optional for page entries".to_string(),
         );
     }
     if !issues.is_empty() {
@@ -505,25 +508,42 @@ pub fn review_candidates(
     }
     let audit = VisualAudit::load(official_path)?;
     for update in &updates {
-        let Some(review) = audit.candidate_reviews.iter().find(|review| {
-            review.source == update.source
-                && review.page == update.page
-                && review.candidate_id == update.candidate_id
-        }) else {
-            issues.push(format!("candidate not found: {}", update.candidate_id));
-            continue;
+        let label = update
+            .candidate_id
+            .clone()
+            .unwrap_or_else(|| page_key(&update.source, update.page));
+        let digest = match &update.candidate_id {
+            Some(candidate_id) => {
+                let Some(review) = audit.candidate_reviews.iter().find(|review| {
+                    review.source == update.source
+                        && review.page == update.page
+                        && &review.candidate_id == candidate_id
+                }) else {
+                    issues.push(format!("candidate not found: {label}"));
+                    continue;
+                };
+                review.source_digest.as_deref()
+            }
+            None => {
+                let Some(entry) = audit
+                    .source_pages
+                    .iter()
+                    .find(|entry| entry.source == update.source && entry.page == update.page)
+                else {
+                    issues.push(format!("page entry not found: {label}"));
+                    continue;
+                };
+                entry.source_digest.as_deref()
+            }
         };
-        if let Some(digest) = review.source_digest.as_deref()
-            && let Some(actual) = inventory_digest(inventory, &review.source)
+        if let Some(digest) = digest
+            && let Some(actual) = inventory_digest(inventory, &update.source)
             && actual != digest
         {
-            issues.push(format!(
-                "{}: stale review source digest",
-                update.candidate_id
-            ));
+            issues.push(format!("{label}: stale review source digest"));
         }
         if !DECISIONS.contains(&update.decision.as_str()) {
-            issues.push(format!("{}: unknown decision", update.candidate_id));
+            issues.push(format!("{label}: unknown decision"));
         }
     }
     if !issues.is_empty() {
@@ -974,5 +994,41 @@ mod tests {
         .expect("review");
         assert_eq!(rejected.reviewed, 0);
         assert!(!rejected.issues.is_empty());
+    }
+
+    #[test]
+    fn page_only_review_marks_the_page_entry_reviewed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("visual-audit.json");
+        let inv = inventory(10, &[1]);
+        let store = store(vec![candidate("PD0:p1:b0", 1, "text", "text", "describe")]);
+        write_store(dir.path(), &store);
+        let plan = build_plan(dir.path(), &inv, &store, &[], DEFAULT_MIN_SCORE);
+        apply_seed(&path, &seed_audit(&plan), &inv, &plan, false).expect("apply");
+
+        let outcome = review_candidates(
+            &path,
+            &[json!({
+                "page_key": "PD0:1",
+                "decision": "describe",
+                "reason": "page disposition verified against the source",
+            })],
+            "reviewer",
+            "2026-11-27T00:00:00Z",
+            &inv,
+            &plan,
+            false,
+        )
+        .expect("review");
+        assert_eq!(outcome.reviewed, 1, "{:?}", outcome);
+        let audit = VisualAudit::load(&path).expect("official");
+        let entry = audit
+            .source_pages
+            .iter()
+            .find(|entry| entry.source == "PD0" && entry.page == 1)
+            .expect("page entry");
+        assert!(entry.reviewed());
+        assert_eq!(entry.reviewed_by(), Some("reviewer"));
+        assert_eq!(entry.review_status(), Some("reviewed"));
     }
 }
