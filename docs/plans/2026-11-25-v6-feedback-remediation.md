@@ -1,6 +1,6 @@
 # V6 feedback remediation — detailed plan
 
-- **Status:** Implemented — all 19 findings covered; portable gates pass, external production gates require maintainer staging and human review.
+- **Status:** Implemented — all 19 findings have code, tests and documented gates; remaining production staging and human release approvals are explicit maintainer gates, and unresolved pd4 font-program evidence is disclosed rather than claimed complete.
 - **Date:** 2026-11-25
 - **Review:** 2026-11-26
 - **Baseline:** Folisift 0.24.0, build 271, MCP schema 19, 41 tools
