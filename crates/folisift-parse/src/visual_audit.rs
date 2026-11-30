@@ -1388,12 +1388,36 @@ pub(crate) fn figure_gate(
     intentional_pages: &[usize],
     min_score: u32,
 ) -> FigureGate {
+    figure_gate_inner(guide_dir, inventory, min_score, &|_, page| {
+        intentional_pages.contains(&page)
+    })
+}
+
+/// Source-qualified variant of [`figure_gate`].
+pub(crate) fn figure_gate_with_keys(
+    guide_dir: &Path,
+    inventory: &Inventory,
+    intentional_keys: &[String],
+    min_score: u32,
+) -> FigureGate {
+    figure_gate_inner(guide_dir, inventory, min_score, &|source, page| {
+        intentional_keys.contains(&crate::visual_plan::page_key(source, page))
+    })
+}
+
+fn figure_gate_inner(
+    guide_dir: &Path,
+    inventory: &Inventory,
+    min_score: u32,
+    intentional: &dyn Fn(&str, usize) -> bool,
+) -> FigureGate {
     let index_path = guide_dir.join(CANDIDATE_INDEX_PATH);
     let canonical_path = guide_dir.join(CANDIDATE_STORAGE_DIR);
     let snapshot = match CandidateManifest::load_store(guide_dir) {
         Ok(snapshot) => snapshot,
         Err(error) => {
-            let mut pages = raw_figure_pages(guide_dir, inventory, intentional_pages);
+            let mut pages = raw_figure_pages(guide_dir, inventory, &[]);
+            pages.retain(|(source, page)| !intentional(source, *page));
             pages.sort();
             pages.dedup();
             return FigureGate {
@@ -1424,7 +1448,8 @@ pub(crate) fn figure_gate(
         CandidateIndexStatus::Missing | CandidateIndexStatus::Current => None,
     };
     if snapshot.storage == CandidateStorage::Empty {
-        let mut pages = raw_figure_pages(guide_dir, inventory, intentional_pages);
+        let mut pages = raw_figure_pages(guide_dir, inventory, &[]);
+        pages.retain(|(source, page)| !intentional(source, *page));
         pages.sort();
         pages.dedup();
         return FigureGate {
@@ -1440,7 +1465,8 @@ pub(crate) fn figure_gate(
     let manifest = snapshot.manifest;
     let stale = manifest_stale_reason(&manifest, inventory);
     if stale.is_some() {
-        let mut pages = raw_figure_pages(guide_dir, inventory, intentional_pages);
+        let mut pages = raw_figure_pages(guide_dir, inventory, &[]);
+        pages.retain(|(source, page)| !intentional(source, *page));
         pages.sort();
         pages.dedup();
         return FigureGate {
@@ -1457,13 +1483,13 @@ pub(crate) fn figure_gate(
         .gate_pages(min_score)
         .into_iter()
         .collect::<Vec<_>>();
-    pages.retain(|(_, page)| !intentional_pages.contains(page));
+    pages.retain(|(source, page)| !intentional(source, *page));
     pages.sort();
     pages.dedup();
     let mut candidates = Vec::new();
     for source in &manifest.sources {
         for candidate in &source.candidates {
-            if candidate.score < min_score || intentional_pages.contains(&candidate.page) {
+            if candidate.score < min_score || intentional(&candidate.source, candidate.page) {
                 continue;
             }
             let decorative = matches!(

@@ -2565,15 +2565,32 @@ impl FolisiftServer {
         let inventory = self.load_or_analyze_inventory(&guide).await?;
         let store = folisift_parse::CandidateManifest::load_store(&guide.dir)
             .map_err(|error| error.to_string())?;
-        // Intentional pages are page numbers, not source-qualified keys. They
-        // exempt that page on every source; they are never attributed to the
-        // first configured source.
         let intentional = guide
             .config
             .audit
             .as_ref()
             .map(|policy| policy.intentional_pages.clone())
             .unwrap_or_default();
+        let mut intentional_keys = guide
+            .config
+            .audit
+            .as_ref()
+            .map(|policy| {
+                policy
+                    .intentional_page_keys
+                    .iter()
+                    .map(|item| folisift_parse::visual_page_key(&item.source, item.page))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        for source in &inventory.sources {
+            let id = source.filename.trim_end_matches(".pdf");
+            for page in &intentional {
+                intentional_keys.push(folisift_parse::visual_page_key(id, *page));
+            }
+        }
+        intentional_keys.sort();
+        intentional_keys.dedup();
         let min_score = guide
             .config
             .audit
@@ -2581,13 +2598,23 @@ impl FolisiftServer {
             .and_then(|policy| policy.visual_min_score)
             .unwrap_or(folisift_parse::VISUAL_DEFAULT_MIN_SCORE as u8)
             as u32;
-        let plan = folisift_parse::build_visual_plan(
-            &guide.dir,
-            &inventory,
-            &store,
-            &intentional,
-            min_score,
-        );
+        let plan = if intentional_keys.is_empty() {
+            folisift_parse::build_visual_plan(
+                &guide.dir,
+                &inventory,
+                &store,
+                &intentional,
+                min_score,
+            )
+        } else {
+            folisift_parse::build_visual_plan_with_keys(
+                &guide.dir,
+                &inventory,
+                &store,
+                &intentional_keys,
+                min_score,
+            )
+        };
         let seed_path = self
             .workspace
             .resolve_write(guide.dir.join("data/visual-audit.seed.json"))

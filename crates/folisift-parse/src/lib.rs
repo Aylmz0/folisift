@@ -118,7 +118,8 @@ pub use visual_candidates::{
 pub use visual_plan::{
     ApplyOutcome as VisualApplyOutcome, DEFAULT_MIN_SCORE as VISUAL_DEFAULT_MIN_SCORE,
     ReviewOutcome as VisualReviewOutcome, SEED_CANDIDATE_SCOPE, SEED_ORIGIN, SEED_PAGE_SCOPE,
-    VisualPlan, apply_seed, build_plan as build_visual_plan, page_key as visual_page_key,
+    VisualPlan, apply_seed, build_plan as build_visual_plan,
+    build_plan_with_keys as build_visual_plan_with_keys, page_key as visual_page_key,
     plan_report as visual_plan_report, review_candidates as review_visual_candidates,
     seed_audit as visual_seed_audit, suggested_decision as visual_suggested_decision,
 };

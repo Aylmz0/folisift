@@ -57,11 +57,11 @@ closed with fresh subagents on `opencode-go/hy4-flash-free`:
 - CLI/MCP candidate writes now use canonical per-source files under a
   guide/source lock, with an explicit derived-index rebuild command.
 
-Remaining known limitations: `intentional_pages` is still `Vec<usize>` rather
-than source-qualified `PageKey` objects. These are documented deviations, not
-silent claims of full coverage. Semantic similarity is computed only when the
-bundled local Model2Vec model is available; otherwise the field is explicitly
-`unavailable` and never changes `verified`.
+Remaining known limitation: the legacy numeric `audit.intentional_pages`
+field still exempts a page on every source. Source-qualified exemptions with
+reason and review provenance are available through `intentional_page_keys`;
+they take precedence whenever present. This is a documented compatibility
+behavior, not a silent claim of source-level precision.
 
 The font-program probe resolves all observed PUA occurrences in `pd1` and
 `pd3`, but 16/494 `pd4` occurrences remain `font-program=unresolved`. They stay

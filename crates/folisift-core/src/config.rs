@@ -189,10 +189,27 @@ pub struct GuideConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IntentionalPageKey {
+    /// Portable source id, never an absolute path.
+    pub source: String,
+    pub page: usize,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditPolicy {
-    /// Pages that are intentionally short (divider, full-page figure, TOC).
+    /// Legacy page-number exemptions; applied to every source.
     #[serde(default)]
     pub intentional_pages: Vec<usize>,
+    /// Source-qualified exemptions with reason and review provenance.
+    #[serde(default)]
+    pub intentional_page_keys: Vec<IntentionalPageKey>,
     /// off, warn or required for pages with figure/table evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visual_gate: Option<String>,

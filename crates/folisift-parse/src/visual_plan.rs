@@ -172,11 +172,53 @@ pub fn build_plan(
     min_score: u32,
 ) -> VisualPlan {
     let gate = figure_gate(guide_dir, inventory, intentional_pages, min_score);
+    build_plan_inner(
+        guide_dir,
+        inventory,
+        store,
+        gate,
+        &|_, page| intentional_pages.contains(&page),
+        min_score,
+    )
+}
+
+/// Build a plan with source-qualified intentional-page exemptions.
+pub fn build_plan_with_keys(
+    guide_dir: &Path,
+    inventory: &Inventory,
+    store: &CandidateStoreSnapshot,
+    intentional_keys: &[String],
+    min_score: u32,
+) -> VisualPlan {
+    let gate = crate::visual_audit::figure_gate_with_keys(
+        guide_dir,
+        inventory,
+        intentional_keys,
+        min_score,
+    );
+    build_plan_inner(
+        guide_dir,
+        inventory,
+        store,
+        gate,
+        &|source, page| intentional_keys.contains(&page_key(source, page)),
+        min_score,
+    )
+}
+
+fn build_plan_inner(
+    _guide_dir: &Path,
+    inventory: &Inventory,
+    store: &CandidateStoreSnapshot,
+    gate: crate::visual_audit::FigureGate,
+    intentional: &dyn Fn(&str, usize) -> bool,
+    min_score: u32,
+) -> VisualPlan {
     let mut expected = BTreeSet::new();
     for source in &inventory.sources {
         let id = source.filename.trim_end_matches(".pdf");
         for page in &source.low_text_pages {
-            if intentional_pages.contains(page) {
+            if intentional(id, *page) {
                 continue;
             }
             expected.insert(page_key(id, *page));
@@ -994,6 +1036,28 @@ mod tests {
         .expect("review");
         assert_eq!(rejected.reviewed, 0);
         assert!(!rejected.issues.is_empty());
+    }
+
+    #[test]
+    fn source_qualified_intentional_page_exempts_only_its_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut inv = inventory(10, &[1, 2]);
+        let mut second = inv.sources[0].clone();
+        second.filename = "PD1.pdf".to_string();
+        second.title = "PD1".to_string();
+        second.path = "sources/PD1.pdf".to_string();
+        inv.sources.push(second);
+        let store = store(Vec::new());
+        write_store(dir.path(), &store);
+        let plan = build_plan_with_keys(
+            dir.path(),
+            &inv,
+            &store,
+            &["PD1:2".to_string()],
+            DEFAULT_MIN_SCORE,
+        );
+        assert!(plan.expected_pages.contains(&"PD0:2".to_string()));
+        assert!(!plan.expected_pages.contains(&"PD1:2".to_string()));
     }
 
     #[test]

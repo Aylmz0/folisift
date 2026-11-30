@@ -54,9 +54,11 @@ qualitative schematics, but it is not a plotting library.
    quarantined and rebuilt.
 9. Visual audit schema 2 records page and candidate provenance separately.
    Legacy schema-1 page entries migrate to `legacy-unverified`; `visual_audit`
-   can plan, seed, apply and review drafts, but only explicit human
-   `reviewer`/`reviewed_at`/reason decisions make candidate reviews reviewed.
-   Seed never materializes assets or executes D2.
+   can plan, seed, apply, review candidates and source-qualified page entries.
+   `audit.intentional_page_keys` carries `{source,page,reason,reviewer,reviewed_at,
+   source_digest}` exemptions; legacy numeric `intentional_pages` remains a
+   compatibility fallback that exempts the page on every source. Seed never
+   materializes assets or executes D2.
 10. Seed suggestions are evidence-derived, never a uniform placeholder:
     low-text/text reconstruction produces a `describe` draft, a real or native
     table produces `native_table`, an exact chart produces `embed_crop` with no
