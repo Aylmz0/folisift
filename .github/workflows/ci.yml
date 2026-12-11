@@ -1,10 +1,10 @@
 name: CI
 
-# Test, style-preview and dependency-audit jobs are parked for now.
-# They need a PDFium bootstrap step and were consuming the free Actions quota
-# with 8-10 minute failing runs on three operating systems. The release gate is
-# `make acceptance` locally; re-enable these jobs when CI can install PDFium and
-# the flaky cross-platform cases are fixed.
+# The cross-platform test, style-preview and dependency-audit jobs are parked
+# for now; they consumed the free Actions quota with 8-10 minute failing runs on
+# three operating systems, and the release gate is `make acceptance` locally.
+# The lint job stays on Linux and installs the pinned PDFium sidecar so the
+# PDFium-backed parse and figure tests can run.
 
 on:
   push:
@@ -22,6 +22,21 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # Keep in sync with PDFIUM_VERSION in crates/folisift-parse/src/pdfium.rs.
+      # rust-cache can restore the build artifacts without ~/.cache/pdfium-rs,
+      # so the sidecar must be installed explicitly before the tests run.
+      - name: Install PDFium
+        run: |
+          dir="$HOME/.cache/pdfium-rs/chromium_8058/pdfium-linux-x64"
+          if [ ! -f "$dir/lib/libpdfium.so" ] || [ ! -d "$dir/include" ]; then
+            mkdir -p "$dir"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/pdfium-linux-x64.tgz" \
+              "https://github.com/run-llama/pdfium-binaries/releases/download/chromium%2F8058/pdfium-linux-x64.tgz"
+            echo "2dd418a8974dbb373ad281f99b6f95ed02e01b1a2bb2e05e772c80b7587577b5  $RUNNER_TEMP/pdfium-linux-x64.tgz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/pdfium-linux-x64.tgz" -C "$dir"
+          fi
+          echo "PDFIUM_LIB_PATH=$dir/lib" >> "$GITHUB_ENV"
+          echo "PDFIUM_INCLUDE_PATH=$dir/include" >> "$GITHUB_ENV"
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo clippy -p folisift-cli --all-targets --features ocr-tesseract -- -D warnings
