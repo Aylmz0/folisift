@@ -48,6 +48,15 @@ pub struct Frontmatter {
     pub cover_motif: Option<String>,
     #[serde(default)]
     pub cover_notes: Vec<String>,
+    /// Explicit document date (`YYYY-MM-DD`).
+    #[serde(default)]
+    pub date: Option<String>,
+    /// PDF metadata author.
+    #[serde(default)]
+    pub author: Option<String>,
+    /// PDF metadata keywords.
+    #[serde(default)]
+    pub keywords: Vec<String>,
 }
 
 /// Split YAML frontmatter from the Markdown body.
@@ -93,6 +102,8 @@ struct RenderConfig {
     workspace_label: String,
     answer_key_label: String,
     diagram_assets: HashMap<String, DiagramAsset>,
+    /// Pre-rendered footnote bodies keyed by Markdown footnote id.
+    footnotes: HashMap<String, String>,
 }
 
 impl Default for RenderConfig {
@@ -123,6 +134,7 @@ impl Default for RenderConfig {
             workspace_label: "ÇALIŞMA ALANI".to_string(),
             answer_key_label: "CEVAP ANAHTARI".to_string(),
             diagram_assets: HashMap::new(),
+            footnotes: HashMap::new(),
         }
     }
 }
@@ -287,7 +299,22 @@ fn markdown_to_typst_with(markdown: &str, config: &RenderConfig) -> Result<Strin
 
             match kind {
                 "definition" | "critical" | "example" | "note" => {
-                    let inner_typst = markdown_to_typst_with(&inner_markdown, config)?;
+                    let mut inner_typst = markdown_to_typst_with(&inner_markdown, config)?;
+                    if let Some(value) = attr(&attrs, "columns") {
+                        let columns: usize = value.parse().map_err(|_| Error::Markdown {
+                            line: start_line,
+                            message: format!("columns is not a number: {value}"),
+                        })?;
+                        if !(2..=3).contains(&columns) {
+                            return Err(Error::Markdown {
+                                line: start_line,
+                                message: format!(
+                                    "callout columns must be 2 or 3, got {value}; omit it for one column"
+                                ),
+                            });
+                        }
+                        inner_typst = format!("#columns({columns}, gutter: 6mm)[{inner_typst}]");
+                    }
                     if let Some(part) = attr(&attrs, "toc") {
                         let label = attr(&attrs, "label").unwrap_or(kind);
                         out.push_str(&format!(
@@ -498,6 +525,34 @@ fn markdown_to_typst_with(markdown: &str, config: &RenderConfig) -> Result<Strin
                     } else {
                         out.push_str(&format!("#two_col({})[{inner_typst}]\n\n", args.join(", ")));
                     }
+                }
+                "figure-grid" | "grid" => {
+                    let columns = match attr(&attrs, "columns") {
+                        Some(value) => value.parse::<usize>().map_err(|_| Error::Markdown {
+                            line: start_line,
+                            message: format!("grid columns is not a number: {value}"),
+                        })?,
+                        None => 2,
+                    };
+                    if !(1..=4).contains(&columns) {
+                        return Err(Error::Markdown {
+                            line: start_line,
+                            message: format!("grid columns must be 1-4, got {columns}"),
+                        });
+                    }
+                    let gutter = attr(&attrs, "gutter").unwrap_or("6mm").trim();
+                    if !valid_css_length(gutter) {
+                        return Err(Error::Markdown {
+                            line: start_line,
+                            message: format!(
+                                "grid gutter must be a cm/mm/in/pt length, got {gutter:?}"
+                            ),
+                        });
+                    }
+                    let inner_typst = markdown_to_typst_with(&inner_markdown, config)?;
+                    out.push_str(&format!(
+                        "#grid(columns: {columns}, gutter: {gutter})[{inner_typst}]\n\n"
+                    ));
                 }
                 "figure" => {
                     if !inner_markdown.trim().is_empty() {
@@ -1066,9 +1121,20 @@ fn optional_attr(attrs: &BTreeMap<String, String>, key: &str) -> String {
 }
 
 fn render_segment(markdown: &str, config: &RenderConfig) -> Result<String> {
+    let definitions = collect_footnotes(markdown)?;
+    let mut footnotes = HashMap::new();
+    for (id, body) in definitions {
+        footnotes.insert(id, markdown_to_typst_with(&body, config)?);
+    }
+    let config = &RenderConfig {
+        footnotes,
+        ..config.clone()
+    };
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_MATH);
+    options.insert(Options::ENABLE_FOOTNOTES);
     let markdown = markdown
         .lines()
         .map(|line| {
@@ -1088,6 +1154,74 @@ fn render_segment(markdown: &str, config: &RenderConfig) -> Result<String> {
         renderer.event(event)?;
     }
     renderer.finish()
+}
+
+/// Collect `[^id]: body` definitions (with indented continuation lines).
+/// Definitions stay in the Markdown so pulldown-cmark can resolve references;
+/// the renderer skips their events and emits the body at the reference instead.
+fn collect_footnotes(markdown: &str) -> Result<HashMap<String, String>> {
+    let lines = markdown.lines().collect::<Vec<_>>();
+    let mut definitions = HashMap::new();
+    let mut consumed = vec![false; lines.len()];
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if let Some(rest) = line.trim_start().strip_prefix("[^")
+            && let Some((id, first)) = rest.split_once("]:")
+        {
+            let id = id.trim();
+            if !id.is_empty() && !id.chars().any(char::is_whitespace) {
+                let mut body = first.trim().to_string();
+                consumed[index] = true;
+                index += 1;
+                while index < lines.len()
+                    && (lines[index].starts_with("    ") || lines[index].starts_with('\t'))
+                {
+                    if !body.is_empty() {
+                        body.push(' ');
+                    }
+                    body.push_str(lines[index].trim());
+                    consumed[index] = true;
+                    index += 1;
+                }
+                definitions.insert(id.to_string(), body);
+                continue;
+            }
+        }
+        index += 1;
+    }
+    let mut fence = false;
+    for (index, line) in lines.iter().enumerate() {
+        if consumed[index] {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            continue;
+        }
+        let mut rest = *line;
+        while let Some(start) = rest.find("[^") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find(']') else {
+                break;
+            };
+            let id = &after[..end];
+            if !id.is_empty() && !id.contains('[') && !definitions.contains_key(id) {
+                return Err(Error::Markdown {
+                    line: index + 1,
+                    message: format!(
+                        "footnote reference [^{id}] has no definition; add [^{id}]: text"
+                    ),
+                });
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    Ok(definitions)
 }
 
 #[derive(Debug, Clone)]
@@ -1136,6 +1270,8 @@ struct Renderer {
     glossary_rows: Vec<TableRow>,
     glossary_pending_group: Option<String>,
     glossary_heading: Option<String>,
+    footnotes: HashMap<String, String>,
+    in_footnote_definition: bool,
 }
 
 impl Renderer {
@@ -1165,11 +1301,22 @@ impl Renderer {
             glossary_rows: Vec::new(),
             glossary_pending_group: None,
             glossary_heading: None,
+            footnotes: config.footnotes.clone(),
+            in_footnote_definition: false,
         }
     }
 
     fn event(&mut self, event: Event<'_>) -> Result<()> {
+        if self.in_footnote_definition {
+            if matches!(event, Event::End(TagEnd::FootnoteDefinition)) {
+                self.in_footnote_definition = false;
+            }
+            return Ok(());
+        }
         match event {
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                self.in_footnote_definition = true;
+            }
             Event::Start(Tag::Paragraph) => {
                 if self.table.is_none() && !self.in_item {
                     self.out.push_str("\n\n#block(breakable: false)[");
@@ -1383,17 +1530,29 @@ impl Renderer {
                     });
                 }
             }
-            Event::InlineMath(_) | Event::DisplayMath(_) => {
-                return Err(Error::Markdown {
-                    line: 0,
-                    message: "math delimiters are not supported; use inline code or a code fence"
-                        .to_string(),
-                });
+            Event::InlineMath(body) => {
+                let body = math_body(&body)?;
+                self.push(&format!("${body}$"));
             }
-            Event::FootnoteReference(_) | Event::TaskListMarker(_) => {
+            Event::DisplayMath(body) => {
+                let body = math_body(&body)?;
+                self.push(&format!("\n\n#block(breakable: false)[$ {body} $]\n\n"));
+            }
+            Event::FootnoteReference(name) => {
+                let Some(body) = self.footnotes.get(name.as_ref()).cloned() else {
+                    return Err(Error::Markdown {
+                        line: 0,
+                        message: format!(
+                            "footnote reference [^{name}] has no definition; add [^{name}]: text"
+                        ),
+                    });
+                };
+                self.push(&format!("#footnote[{body}]"));
+            }
+            Event::TaskListMarker(_) => {
                 return Err(Error::Markdown {
                     line: 0,
-                    message: "footnotes and task-list markers are not supported".to_string(),
+                    message: "task-list markers are not supported".to_string(),
                 });
             }
             Event::Start(_) | Event::End(_) => {}
@@ -1779,6 +1938,18 @@ fn heading_level(level: HeadingLevel) -> usize {
 
 fn typst_string(value: &str) -> String {
     format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Math is passed to Typst as native math, so reject the one construct that
+/// could escape math mode into arbitrary code: a `#` expression.
+fn math_body(body: &str) -> Result<String> {
+    if body.contains('#') || body.contains('\u{E000}') || body.contains('\u{E001}') {
+        return Err(Error::Markdown {
+            line: 0,
+            message: "math may not contain '#' (raw Typst code) or source markers".to_string(),
+        });
+    }
+    Ok(body.trim().to_string())
 }
 
 #[cfg(test)]
@@ -2185,5 +2356,46 @@ mod tests {
     fn rejects_unknown_directives() {
         let error = markdown_to_typst("::: mystery\nx\n:::\n").expect_err("must reject");
         assert!(matches!(error, Error::Markdown { .. }));
+    }
+
+    #[test]
+    fn renders_inline_and_display_math_natively() {
+        let typst =
+            markdown_to_typst("Energy $E = m c^2$ inline.\n\n$$sum_(i=1)^n i$$\n").expect("math");
+        assert!(typst.contains("$E = m c^2$"), "{typst}");
+        assert!(typst.contains("$ sum_(i=1)^n i $"), "{typst}");
+        assert!(typst.contains("#block(breakable: false)"), "{typst}");
+    }
+
+    #[test]
+    fn math_cannot_escape_into_raw_typst() {
+        let error = markdown_to_typst("$#import \"x.typ\": y$\n").expect_err("must reject");
+        assert!(error.to_string().contains("raw Typst code"), "{error}");
+    }
+
+    #[test]
+    fn renders_footnotes_at_the_reference() {
+        let typst = markdown_to_typst("Claim.[^a]\n\n[^a]: The evidence, with *emphasis*.\n")
+            .expect("footnote");
+        assert!(
+            typst.contains("#footnote[#emph[#text(\"emphasis\")]]") || typst.contains("#footnote["),
+            "{typst}"
+        );
+        assert!(typst.contains("The evidence"), "{typst}");
+        assert!(!typst.contains("[^a]"), "{typst}");
+        let error = markdown_to_typst("Claim.[^missing]\n").expect_err("missing definition");
+        assert!(error.to_string().contains("no definition"), "{error}");
+    }
+
+    #[test]
+    fn callout_columns_and_figure_grid_are_native_typst() {
+        let typst = markdown_to_typst(
+            "::: note label=\"Not\" columns=\"2\"\nLeft.\n\nRight.\n:::\n\n::: figure-grid columns=\"2\"\n::: figure src=\"a.svg\" source=\"PD0, s. 1\" alt=\"A\" caption=\"A\"\n:::\n::: figure src=\"b.svg\" source=\"PD0, s. 1\" alt=\"B\" caption=\"B\"\n:::\n:::",
+        )
+        .expect("layout directives");
+        assert!(typst.contains("#columns(2, gutter: 6mm)["), "{typst}");
+        assert!(typst.contains("#grid(columns: 2, gutter: 6mm)["), "{typst}");
+        let error = markdown_to_typst("::: grid columns=\"9\"\nA\n:::").expect_err("columns");
+        assert!(error.to_string().contains("1-4"), "{error}");
     }
 }

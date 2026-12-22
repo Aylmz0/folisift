@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "id": "studio-atlas",
+  "name": "Studio Scientific Atlas",
+  "status": "local",
+  "body": "Inter",
+  "heading": "Fraunces",
+  "mono": "JetBrains Mono",
+  "use": "Scientific and natural-history reports with a serif display face."
+}

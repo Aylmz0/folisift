@@ -7,7 +7,8 @@
   "aesthetic": "brief",
   "supported_structures": [
     "executive-brief",
-    "a-g"
+    "a-g",
+    "report"
   ],
   "supported_languages": [
     "tr",

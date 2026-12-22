@@ -537,9 +537,12 @@
   cover_title: none,
   cover_motif: none,
   cover_notes: (),
+  date: none,
+  author: "Folisift",
+  keywords: (),
   body,
 ) = {
-  set document(title: title, author: "Folisift")
+  set document(title: title, author: author, keywords: keywords, date: date)
   sheet_title.update(running)
   doc_lang.update(language)
   set page(
@@ -628,9 +631,12 @@
   cover_title: none,
   cover_motif: none,
   cover_notes: (),
+  date: none,
+  author: "Folisift",
+  keywords: (),
   body,
 ) = {
-  set document(title: title, author: "Folisift")
+  set document(title: title, author: author, keywords: keywords, date: date)
   sheet_title.update(running)
   doc_lang.update(language)
   set page(

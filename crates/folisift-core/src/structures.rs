@@ -52,6 +52,10 @@ const CONCEPT_SUMMARY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../structures/concept-summary.json"
 ));
+const REPORT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../structures/report.json"
+));
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StructurePack {
@@ -97,6 +101,7 @@ pub fn packs() -> Vec<StructurePack> {
         ORGANISER,
         WORKBOOK,
         CONCEPT_SUMMARY,
+        REPORT,
     ]
     .iter()
     .map(|text| serde_json::from_str(text).expect("built-in structure pack must be valid JSON"))

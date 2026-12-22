@@ -12,8 +12,9 @@ pub mod markdown;
 pub mod styles;
 pub mod world;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use typst::foundations::Datetime;
 use typst::{World, WorldExt, compile};
 use typst_layout::PagedDocument;
 
@@ -85,6 +86,17 @@ pub struct RenderOptions<'a> {
     pub styles_root: Option<&'a Path>,
     /// Optional build-cache directory. Cache failures never fail a build.
     pub cache_dir: Option<&'a Path>,
+    /// Workspace-resolved local font directories; empty uses only the
+    /// embedded faces.
+    pub font_dirs: &'a [PathBuf],
+    /// Explicit document date (`YYYY-MM-DD`); frontmatter wins over this.
+    pub date: Option<&'a str>,
+    /// PDF metadata author; frontmatter wins over this.
+    pub author: Option<&'a str>,
+    /// PDF metadata keywords; frontmatter wins over this.
+    pub keywords: &'a [String],
+    /// Enforce PDF/UA-1 conformance at export.
+    pub pdf_ua: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -119,14 +131,39 @@ pub fn render(content: &str, options: &RenderOptions<'_>) -> Result<Rendered> {
     let diagram_assets =
         diagram::load_assets_with_theme(options.guide_root, &body, Some(&diagram_theme_digest))?;
     assets::lint_assets(&body, options.guide_root)?;
+    let date = frontmatter.date.as_deref().or(options.date);
+    let author = frontmatter
+        .author
+        .as_deref()
+        .or(options.author)
+        .unwrap_or("Folisift");
+    let keywords = if frontmatter.keywords.is_empty() {
+        options.keywords
+    } else {
+        &frontmatter.keywords
+    };
+    let (year, month, day) =
+        folisift_core::date::parse(date.unwrap_or(folisift_core::date::DEFAULT_DATE))
+            .map_err(Error::Date)?;
+    let font_digest =
+        world::font_dir_digest(options.font_dirs).map_err(|message| Error::Style {
+            id: "fonts".to_string(),
+            message,
+        })?;
     let cache_key = build_cache_key(
         content,
         &profile,
         &loaded,
         &strings,
-        &body,
         options.guide_root,
         &diagram_assets,
+        CacheMetadata {
+            date,
+            author,
+            keywords,
+            font_digest: &font_digest,
+            pdf_ua: options.pdf_ua,
+        },
     );
     if let Some(cache_dir) = options.cache_dir
         && let Some(cached) = load_cached(cache_dir, &cache_key)
@@ -197,8 +234,18 @@ pub fn render(content: &str, options: &RenderOptions<'_>) -> Result<Rendered> {
     } else {
         format!("({cover_notes},)")
     };
+    let keywords = keywords
+        .iter()
+        .map(|keyword| typst_string(keyword))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let keywords = if keywords.is_empty() {
+        "()".to_string()
+    } else {
+        format!("({keywords},)")
+    };
     let source = format!(
-        "{template}\n\n#show: {document_function}.with(\n  title: {},\n  subtitle: {},\n  course: {},\n  language: {},\n  sources: ({}),\n  running: {},\n  pilot: {},\n  deck: {},\n  cover_kicker: {},\n  cover_title: {},\n  cover_motif: {},\n  cover_notes: {},\n)\n\n{}",
+        "{template}\n\n#show: {document_function}.with(\n  title: {},\n  subtitle: {},\n  course: {},\n  language: {},\n  sources: ({}),\n  running: {},\n  pilot: {},\n  deck: {},\n  cover_kicker: {},\n  cover_title: {},\n  cover_motif: {},\n  cover_notes: {},\n  date: datetime(year: {year}, month: {month}, day: {day}),\n  author: {},\n  keywords: {},\n)\n\n{}",
         typst_string(title),
         typst_string(subtitle),
         typst_string(course),
@@ -211,16 +258,42 @@ pub fn render(content: &str, options: &RenderOptions<'_>) -> Result<Rendered> {
         optional_string(frontmatter.cover_title.as_deref()),
         optional_string(frontmatter.cover_motif.as_deref()),
         cover_notes,
+        typst_string(author),
+        keywords,
         body,
     );
 
-    let world = TypstWorld::new(options.guide_root, source).map_err(Error::Typst)?;
+    let world = TypstWorld::new(options.guide_root, source, options.font_dirs, date)
+        .map_err(Error::Typst)?;
+    let families = world.families();
+    for family in [
+        &loaded.fonts.body,
+        &loaded.fonts.heading,
+        &loaded.fonts.mono,
+    ] {
+        if !families.contains(family.as_str()) {
+            return Err(Error::Style {
+                id: loaded.pack.id.clone(),
+                message: format!(
+                    "font family {family:?} is not available; add its .ttf/.otf files under a style.font_dirs directory or choose an embedded pairing"
+                ),
+            });
+        }
+    }
     let warned = compile::<PagedDocument>(&world);
     let document = warned
         .output
         .map_err(|errors| Error::Typst(format_diagnostics(&world, &errors)))?;
     let pages = document.pages().len();
-    let pdf = typst_pdf::pdf(&document, &typst_pdf::PdfOptions::default())
+    let mut pdf_options = typst_pdf::PdfOptions::default();
+    if let Some(datetime) = Datetime::from_ymd(year, month, day) {
+        pdf_options.timestamp = Some(typst_pdf::Timestamp::new_utc(datetime));
+    }
+    if options.pdf_ua {
+        pdf_options.standards = typst_pdf::PdfStandards::new(&[typst_pdf::PdfStandard::Ua_1])
+            .map_err(|error| Error::Typst(error.message().to_string()))?;
+    }
+    let pdf = typst_pdf::pdf(&document, &pdf_options)
         .map_err(|errors| Error::Typst(format!("{errors:?}")))?;
     let warnings = warned
         .warnings
@@ -241,14 +314,22 @@ pub fn render(content: &str, options: &RenderOptions<'_>) -> Result<Rendered> {
     Ok(rendered)
 }
 
+struct CacheMetadata<'a> {
+    date: Option<&'a str>,
+    author: &'a str,
+    keywords: &'a [String],
+    font_digest: &'a str,
+    pdf_ua: bool,
+}
+
 fn build_cache_key(
     content: &str,
     profile: &folisift_core::StyleProfile,
     loaded: &LoadedStyle,
     strings: &StyleStrings,
-    body: &str,
     guide_root: &Path,
     diagrams: &std::collections::HashMap<String, diagram::DiagramAsset>,
+    meta: CacheMetadata<'_>,
 ) -> String {
     let profile = serde_json::to_string(profile).unwrap_or_default();
     let tokens = serde_json::to_string(&loaded.tokens).unwrap_or_default();
@@ -268,13 +349,18 @@ fn build_cache_key(
             .to_string(),
         _ => String::new(),
     };
-    let assets = asset_digest(body, guide_root);
+    let assets = asset_digest(content, guide_root);
     let diagrams = diagram_digest(diagrams);
+    let keywords = meta.keywords.join(",");
     blake3::hash(
         format!(
-            "{}\n{content}\n{profile}\n{}\n{tokens}\n{strings}\n{template_hash}\n{assets}\n{diagrams}\n{}",
+            "{}\n{content}\n{profile}\n{}\n{tokens}\n{strings}\n{template_hash}\n{assets}\n{diagrams}\n{:?}\n{}\n{keywords}\n{}\n{}\n{}",
             env!("CARGO_PKG_VERSION"),
             loaded.pack.id,
+            meta.date,
+            meta.author,
+            meta.font_digest,
+            meta.pdf_ua,
             env!("CARGO_PKG_VERSION"),
         )
         .as_bytes(),

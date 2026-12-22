@@ -19,6 +19,12 @@ data/cache/
 data/pages/
 data/visual/
 
+# Local OFL font files are user inputs, never repository content.
+styles/fonts/**/*.ttf
+styles/fonts/**/*.otf
+styles/fonts/**/*.ttc
+guides/*/assets/fonts/
+
 # Temporary LaTeX/Office files.
 *.aux
 *.log

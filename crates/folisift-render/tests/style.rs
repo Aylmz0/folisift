@@ -16,6 +16,11 @@ fn options(style: &StyleProfile) -> RenderOptions<'_> {
         style: Some(style),
         styles_root: None,
         cache_dir: None,
+        font_dirs: &[],
+        date: None,
+        author: None,
+        keywords: &[],
+        pdf_ua: false,
     }
 }
 
@@ -313,6 +318,7 @@ fn every_structure_pack_renders_in_both_languages() {
                 "workbook" => "workbook",
                 "formula-sheet" => "reference",
                 "concept-summary" => "reader",
+                "report" => "clean",
                 _ => "paper",
             };
             let profile = StyleProfile {

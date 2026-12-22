@@ -40,10 +40,17 @@ dotted/dotless `i`, so `## 1. Giriş`, `## GİRİŞ` and `## Giris` are equivale
 | `knowledge-organiser` | Big questions, Key terms, Timeline, Map, Critical distinctions |
 | `workbook` | Problems, Worked example, Practice, Answer key |
 | `concept-summary` | Big picture, Key concepts, Mechanisms, Examples/comparisons, Connections, Self-check |
+| `report` | Summary, Introduction, Background, Method, Findings, Discussion, Recommendations (References and Appendix optional) |
 
 `a-g` has no required sections because the coverage gate already maps every
 numbered source subsection to a guide heading. The audit section is required
 for every structure.
+
+`report` is the general publication pack. It deliberately opts out of both
+course A–G coverage and revision `source_scope`; the rendered-artifact audit
+(layout, overflow, contrast-tested palette, missing glyphs) is its quality
+gate instead. Pair it with a style that lists `report` in
+`supported_structures` (for example `clean` or `journal`).
 
 ## New guide
 

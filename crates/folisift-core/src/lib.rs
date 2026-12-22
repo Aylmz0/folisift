@@ -7,6 +7,7 @@ pub mod artifact_lock;
 pub mod cards;
 pub mod claims;
 pub mod config;
+pub mod date;
 pub mod diagnostic;
 pub mod error;
 pub mod gates;

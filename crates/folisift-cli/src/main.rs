@@ -1762,6 +1762,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .cloned()
                         .unwrap_or_else(|| "general".to_string()),
                     citation: "page-ref".to_string(),
+                    font_dirs: Vec::new(),
                 };
                 folisift_core::structures::validate(&style.structure, &language, &content)?;
                 if matches!(
@@ -1793,6 +1794,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         style: Some(&style),
                         styles_root: Some(workspace.root()),
                         cache_dir: Some(&workspace.root().join("data/cache/build")),
+                        font_dirs: &[],
+                        date: None,
+                        author: None,
+                        keywords: &[],
+                        pdf_ua: false,
                     },
                 )?;
                 write_pdf(&output, &rendered.pdf)?;

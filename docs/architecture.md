@@ -48,7 +48,9 @@ folisift-cli / mcp            CLI and stdio MCP tools
    directives (`front`, `toc`, `chapter`, boxes, `must-know`, `synthesis`,
    `answer`, `organiser`, `table`, `glossary`, `columns`, `columnbreak`,
    `pagebreak`).
-4. The Typst template renders the PDF with embedded fonts.
+4. The Typst template renders the PDF with the 11 embedded faces plus any
+   allow-listed local font directories (`style.font_dirs`); no font is fetched
+   from the network.
 5. Visual assets are resolved before render: native images live under
    `data/figures/`, page crops under `data/crops/`; both are local-only and
    hash-checked. `::: figure` requires `src`, `caption`, `alt` and `source`.
@@ -93,11 +95,12 @@ Rules:
 ## Content format
 
 Markdown + YAML frontmatter plus `front`, `toc`, `chapter`, `definition`,
-`critical`, `example`, `note`, `table`, `columns`, `columnbreak` and
+`critical`, `example`, `note`, `table`, `columns`, `columnbreak`, `grid` and
 `pagebreak` directives. Source references use `[SOURCE, s. 3]`. Figures use
 `::: figure src=… caption=… source=… alt=…`; the Typst template owns
-numbering. Raw Typst/CSS in a guide is forbidden. The complete authoring
-surface is in `docs/authoring.md`.
+numbering. Inline/display math uses `$…$` / `$$…$$`, and `[^id]` footnotes are
+rendered at the reference. Raw Typst/CSS in a guide is forbidden. The complete
+authoring surface is in `docs/authoring.md`.
 
 ## Generated artifacts
 

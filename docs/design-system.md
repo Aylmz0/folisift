@@ -7,7 +7,7 @@ The evidence for these choices is in
 [`document-genres-and-layout-systems.md`](document-genres-and-layout-systems.md),
 [`revision-format-research.md`](revision-format-research.md) and
 [`typography-standardization-research.md`](typography-standardization-research.md).
-The 19-palette/2-pairing library, the shared scale and the code-size standard
+The 19-palette/6-pairing library, the shared scale and the code-size standard
 are implemented in `styles/palettes/`, `styles/fonts/` and
 [`plans/2026-10-31-typography-standardization-and-font-system.md`](plans/2026-10-31-typography-standardization-and-font-system.md).
 The default visual language is warm, editorial and print-friendly; palette and
@@ -149,10 +149,23 @@ components for the parity fixture and is not the target scale.
 |---|---|---|---|---|
 | `editorial` | Noto Serif | Inter | Noto Sans Mono | embedded, verified |
 | `technical` | Inter | Inter | Noto Sans Mono | embedded, verified |
+| `studio-editorial` | Inter | Instrument Serif | JetBrains Mono | local OFL, needs `style.font_dirs` |
+| `studio-turkish` | Bricolage Grotesque | Fraunces | JetBrains Mono | local OFL, needs `style.font_dirs` |
+| `studio-technical` | Inter | Space Grotesk | JetBrains Mono | local OFL, needs `style.font_dirs` |
+| `studio-atlas` | Inter | Fraunces | JetBrains Mono | local OFL, needs `style.font_dirs` |
 
-Only embedded families are allowed. `academic`, `accessible` and `plex` remain
-candidates until they pass licence, Turkish glyph, embedding and x-height
-tests; they are not selectable in this release.
+The 11 embedded faces remain the offline default. A `local` pairing is resolved
+against the workspace sandbox: `style.font_dirs` lists relative directories,
+and every font file is canonicalized inside its directory before loading.
+Remote URLs, absolute paths, traversal and symlink escapes are rejected, and
+there is no network fetch at render time. Missing families fail the build with
+the family name, never a silent substitution. Layouts that use one family for
+both body and headings (for example `clean`) reject a pairing whose body and
+heading differ. See [`../styles/fonts/README.md`](../styles/fonts/README.md).
+
+Only embedded families are allowed for `embedded` pairings. `academic`,
+`accessible` and `plex` remain candidates until they pass licence, Turkish
+glyph, embedding and x-height tests; they are not selectable in this release.
 
 ## Page layout
 

@@ -397,6 +397,11 @@ pub async fn build(workspace: &Workspace, request: BuildRequest) -> Result<Build
             style: Some(&style),
             styles_root: Some(workspace.root()),
             cache_dir: Some(&workspace.root().join("data/cache/build")),
+            font_dirs: &guide.font_dirs,
+            date: guide.config.date.as_deref(),
+            author: guide.config.author.as_deref(),
+            keywords: &guide.config.keywords,
+            pdf_ua: guide.config.pdf_ua,
         },
     )?;
 

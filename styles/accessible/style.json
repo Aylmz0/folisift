@@ -11,7 +11,8 @@
     "irac",
     "soap",
     "literature-matrix",
-    "executive-brief"
+    "executive-brief",
+    "report"
   ],
   "supported_languages": [
     "tr",
@@ -48,6 +49,10 @@
   ],
   "supported_fonts": [
     "editorial",
-    "technical"
+    "technical",
+    "studio-editorial",
+    "studio-turkish",
+    "studio-technical",
+    "studio-atlas"
   ]
 }

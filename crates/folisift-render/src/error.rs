@@ -23,6 +23,9 @@ pub enum Error {
     #[error("structure: {0}")]
     Structure(String),
 
+    #[error("date: {0}")]
+    Date(String),
+
     #[error("I/O error at {path}: {source}")]
     Io {
         path: PathBuf,

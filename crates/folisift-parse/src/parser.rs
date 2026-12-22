@@ -396,10 +396,10 @@ fn canonical_sections(pages: &[(usize, &str)], prefix: Option<&str>) -> Vec<Cano
                     || next.chars().all(|character| character.is_ascii_digit())
                     || next.starts_with("Bölüm ")
                     || next.starts_with("Chapter ")
-                    || !next
+                    || next
                         .chars()
                         .next()
-                        .is_some_and(|character| !character.is_uppercase())
+                        .is_none_or(|character| character.is_uppercase())
                 {
                     break;
                 }
