@@ -18,7 +18,7 @@ if [[ ! -x "$binary" ]]; then
 fi
 
 if [[ -z "${FOLISIFT_D2:-}" ]]; then
-  echo "check-d2-pdf: set FOLISIFT_D2 to a d2 v0.9.0 binary" >&2
+  echo "check-d2-pdf: set FOLISIFT_D2 to a d2 v0.12.0 binary" >&2
   exit 2
 fi
 

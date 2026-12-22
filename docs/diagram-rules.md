@@ -7,6 +7,11 @@
 - `aspect_ratio` is a direction hint when `direction` is absent.
 - `label_lines` is the preferred multiline label; escaped `\n` also renders.
 - `class_styles` + `node_meta.class` colour legal outcome branches; `grid` builds matrix containers; `vars` avoids repeated literals; local `imports` are under data/d2.
+- Shapes are an offline allowlist: rectangle, square, page, parallelogram, document, cylinder, queue, package, step, callout, stored_data, person, c4-person, diamond, oval, circle, hexagon, cloud.
+- Groups may nest via `parent` (max three levels); per-group `direction` requires TALA.
+- `label_format` is `plain` (default), `markdown` or `math`; the block delimiter grows automatically when label content has pipe-prefixed lines. The sanitizer is the hard gate: no `foreignObject`, no external `href`/`src`, no remote icons.
+- `spacing` accepts `pad`, plus Dagre knobs with `layout: "dagre"` and ELK knobs with `layout: "elk"`.
+- `folisift diagram render-spec --spec <file.json> --out <out.svg>` renders one standalone spec without a guide bundle; it is CLI-only because it runs D2.
 - Node/group `width`/`height` and spec-level `width`/`max_height`/`fit` are validated, not ignored.
 - `allow_page_span` is rejected: there is no real multipage placement. Split
   the diagram instead; a warning cannot bypass the fit contract.

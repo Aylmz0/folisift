@@ -105,6 +105,8 @@ fn diagram_width_changes_the_rendered_image_bbox() {
         imports: Vec::new(),
         class_styles: std::collections::BTreeMap::new(),
         sketch: false,
+        label_format: None,
+        spacing: None,
         nodes: vec![
             folisift_render::diagram::Node {
                 id: "a".to_string(),

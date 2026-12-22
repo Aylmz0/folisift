@@ -331,47 +331,7 @@ fn build_one(
     }
     let d2_home = guide.dir.join("data/d2-home");
     std::fs::create_dir_all(&d2_home)?;
-    let mut command = Command::new(d2);
-    command
-        .env_clear()
-        .env("PATH", "")
-        .env("HOME", &d2_home)
-        .env("TMPDIR", &d2_home)
-        .arg(format!("--layout={}", spec.layout))
-        .arg(format!("--tala-seeds={TALA_SEEDS}"))
-        .arg(format!("--salt={}", diagram::salt(&spec_sha)))
-        .arg("--pad=20")
-        .arg("--theme=0")
-        .arg("--timeout=120")
-        .arg("--no-xml-tag")
-        .arg("--omit-version")
-        .arg(format!(
-            "--font-regular={}",
-            fonts.join("Inter-Regular.ttf").display()
-        ))
-        .arg(format!(
-            "--font-bold={}",
-            fonts.join("Inter-Bold.ttf").display()
-        ))
-        .arg(format!(
-            "--font-italic={}",
-            fonts.join("Inter-Italic.ttf").display()
-        ))
-        .arg(format!(
-            "--font-semibold={}",
-            fonts.join("Inter-SemiBold.ttf").display()
-        ))
-        .arg(format!(
-            "--font-mono={}",
-            fonts.join("NotoSansMono-Regular.ttf").display()
-        ))
-        .arg(&d2_path)
-        .arg(&temp_svg)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if spec.sketch {
-        command.arg("--sketch");
-    }
+    let mut command = d2_command(d2, spec, &spec_sha, &fonts, &d2_home, &d2_path, &temp_svg);
     let output = command.output()?;
     if !output.status.success() {
         let _ = std::fs::remove_file(&temp_svg);
@@ -483,6 +443,164 @@ fn build_one(
             "allow_page_span": manifest.allow_page_span,
         }),
     ))
+}
+
+/// Shared D2 invocation: scrubbed environment, pinned layout/seed/salt, fonts
+/// and validated spacing knobs. The MCP never calls this.
+#[allow(clippy::too_many_arguments)]
+fn d2_command(
+    d2: &Path,
+    spec: &DiagramSpec,
+    spec_sha: &str,
+    fonts: &Path,
+    d2_home: &Path,
+    input: &Path,
+    output: &Path,
+) -> Command {
+    let mut command = Command::new(d2);
+    command
+        .env_clear()
+        .env("PATH", "")
+        .env("HOME", d2_home)
+        .env("TMPDIR", d2_home);
+    if spec.kind != "sequence" {
+        command.arg(format!("--layout={}", spec.layout));
+    }
+    command
+        .arg(format!("--tala-seeds={TALA_SEEDS}"))
+        .arg(format!("--salt={}", diagram::salt(spec_sha)))
+        .arg(format!(
+            "--pad={}",
+            spec.spacing
+                .as_ref()
+                .and_then(|spacing| spacing.pad)
+                .unwrap_or(diagram::DEFAULT_PAD)
+        ))
+        .arg("--theme=0")
+        .arg("--timeout=120")
+        .arg("--no-xml-tag")
+        .arg("--omit-version")
+        .arg(format!(
+            "--font-regular={}",
+            fonts.join("Inter-Regular.ttf").display()
+        ))
+        .arg(format!(
+            "--font-bold={}",
+            fonts.join("Inter-Bold.ttf").display()
+        ))
+        .arg(format!(
+            "--font-italic={}",
+            fonts.join("Inter-Italic.ttf").display()
+        ))
+        .arg(format!(
+            "--font-semibold={}",
+            fonts.join("Inter-SemiBold.ttf").display()
+        ))
+        .arg(format!(
+            "--font-mono={}",
+            fonts.join("NotoSansMono-Regular.ttf").display()
+        ))
+        .arg(input)
+        .arg(output)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(spacing) = &spec.spacing {
+        match spec.layout.as_str() {
+            "dagre" => {
+                if let Some(value) = spacing.dagre_nodesep {
+                    command.arg(format!("--dagre-nodesep={value}"));
+                }
+                if let Some(value) = spacing.dagre_edgesep {
+                    command.arg(format!("--dagre-edgesep={value}"));
+                }
+            }
+            "elk" => {
+                if let Some(value) = spacing.elk_node_between_layers {
+                    command.arg(format!("--elk-nodeNodeBetweenLayers={value}"));
+                }
+                if let Some(value) = spacing.elk_edge_node_between_layers {
+                    command.arg(format!("--elk-edgeNodeBetweenLayers={value}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if spec.sketch {
+        command.arg("--sketch");
+    }
+    command
+}
+
+/// Render one standalone JSON spec to SVG without a guide bundle.
+pub fn render_spec(
+    workspace: &Workspace,
+    spec_file: &str,
+    out: &str,
+    palette: Option<&str>,
+    fonts: Option<&str>,
+) -> CliResult<Value> {
+    let spec_path = workspace.resolve_read(spec_file)?;
+    let out_path = workspace.resolve_write(out)?;
+    let text = std::fs::read_to_string(&spec_path)?;
+    let spec = diagram::spec_from_json(&text)?;
+    let loaded = styles::load_with(workspace.root(), "paper", palette, fonts)?;
+    let theme = DiagramTheme::from_tokens(&loaded.tokens, &loaded.fonts.heading);
+    let fonts_dir = font_dir(workspace)?;
+    let d2 = find_d2().ok_or_else(|| {
+        format!(
+            "D2 {D2_VERSION} is required for `diagram render-spec`; set FOLISIFT_D2 or install it"
+        )
+    })?;
+    check_d2_version(&d2)?;
+    let spec_sha = diagram::spec_hash(&spec)?;
+    let temp = std::env::temp_dir().join(format!("folisift-render-spec-{}", std::process::id()));
+    std::fs::create_dir_all(&temp)?;
+    let d2_input = temp.join(format!("{}.d2", spec.id));
+    let svg_output = temp.join(format!("{}.svg", spec.id));
+    let result = (|| -> CliResult<Value> {
+        std::fs::write(&d2_input, diagram::d2_source(&spec, &theme)?)?;
+        let mut command = d2_command(
+            &d2,
+            &spec,
+            &spec_sha,
+            &fonts_dir,
+            &temp,
+            &d2_input,
+            &svg_output,
+        );
+        let output = command.output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            return Err(format!(
+                "d2 failed for {:?} (exit {}): {}{}",
+                spec.id,
+                output.status,
+                stderr.trim(),
+                if stdout.trim().is_empty() { "" } else { " | " }
+            )
+            .into());
+        }
+        let raw = std::fs::read_to_string(&svg_output)?;
+        let key = &spec_sha[..12.min(spec_sha.len())];
+        let svg = diagram::postprocess_svg(&raw, &spec.title, &spec.alt, &theme.paper, key)?;
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&out_path, &svg)?;
+        Ok(json!({
+            "ok": true,
+            "spec": spec_path.display().to_string(),
+            "out": out_path.display().to_string(),
+            "d2_version": D2_VERSION,
+            "layout": spec.layout,
+            "label_format": spec.label_format,
+            "svg_sha256": blake3::hash(svg.as_bytes()).to_hex().to_string(),
+            "bytes": svg.len(),
+        }))
+    })();
+    let _ = std::fs::remove_dir_all(&temp);
+    result
 }
 
 fn font_digest(fonts: &Path) -> CliResult<String> {

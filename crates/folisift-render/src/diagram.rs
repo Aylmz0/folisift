@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::assets::sanitize_svg;
 use crate::error::{Error, Result};
 
-pub const D2_VERSION: &str = "v0.9.0";
+pub const D2_VERSION: &str = "v0.12.0";
 pub const SPEC_SCHEMA_VERSION: u32 = 3;
 pub const SUPPORTED_SPEC_SCHEMA_VERSIONS: &[u32] = &[2, 3];
 pub const POSTPROCESS_VERSION: u32 = 1;
@@ -26,6 +26,35 @@ pub const MAX_CLASS_MEMBERS: usize = 12;
 pub const MAX_TABLES: usize = 6;
 pub const MAX_COLUMNS: usize = 12;
 pub const DEFAULT_LAYOUT: &str = "tala";
+/// Default D2 `--pad` in pixels.
+pub const DEFAULT_PAD: u32 = 20;
+/// Maximum container nesting depth (root container = 1).
+pub const MAX_GROUP_DEPTH: usize = 3;
+
+/// Node shapes exposed by the spec contract.
+///
+/// `stored_data` is the documented spec spelling; the generator emits D2's
+/// canonical `stored-data`.
+pub const SHAPES: &[&str] = &[
+    "rectangle",
+    "square",
+    "page",
+    "parallelogram",
+    "document",
+    "cylinder",
+    "queue",
+    "package",
+    "step",
+    "callout",
+    "stored_data",
+    "person",
+    "c4-person",
+    "diamond",
+    "oval",
+    "circle",
+    "hexagon",
+    "cloud",
+];
 
 const DEFAULT_DIRECTION: &str = "right";
 
@@ -77,6 +106,12 @@ pub struct DiagramSpec {
     /// Opt-in D2 hand-drawn rendering. Off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sketch: bool,
+    /// Opt-in label syntax: `plain` (default), `markdown` or `math`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_format: Option<String>,
+    /// Spacing knobs forwarded to the D2 invocation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<Spacing>,
     #[serde(default)]
     pub nodes: Vec<Node>,
     #[serde(default)]
@@ -125,6 +160,25 @@ pub struct GridSpec {
     pub columns: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<u8>,
+}
+
+/// Spacing knobs for the D2 invocation.
+///
+/// `pad` applies to every layout; the Dagre and ELK knobs are only accepted
+/// when the spec selects that layout.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Spacing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dagre_nodesep: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dagre_edgesep: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elk_node_between_layers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elk_edge_node_between_layers: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
@@ -225,6 +279,9 @@ pub struct Group {
     pub label: String,
     #[serde(default)]
     pub nodes: Vec<String>,
+    /// Parent container; groups nest up to [`MAX_GROUP_DEPTH`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// Per-container direction; falls back to the diagram direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
@@ -759,6 +816,53 @@ pub fn validate_spec(spec: &DiagramSpec) -> Result<()> {
             return Err(Error::Diagram("grid gap must be at most 100".to_string()));
         }
     }
+    if let Some(format) = &spec.label_format
+        && !matches!(format.as_str(), "plain" | "markdown" | "math")
+    {
+        return Err(Error::Diagram(format!(
+            "unsupported label_format {format:?}; use plain, markdown or math"
+        )));
+    }
+    if let Some(spacing) = &spec.spacing {
+        for (name, value, max) in [
+            ("pad", spacing.pad, 200),
+            ("dagre_nodesep", spacing.dagre_nodesep, 500),
+            ("dagre_edgesep", spacing.dagre_edgesep, 500),
+            (
+                "elk_node_between_layers",
+                spacing.elk_node_between_layers,
+                500,
+            ),
+            (
+                "elk_edge_node_between_layers",
+                spacing.elk_edge_node_between_layers,
+                500,
+            ),
+        ] {
+            if let Some(value) = value
+                && value > max
+            {
+                return Err(Error::Diagram(format!(
+                    "spacing {name} must be at most {max}, got {value}"
+                )));
+            }
+        }
+        if (spacing.dagre_nodesep.is_some() || spacing.dagre_edgesep.is_some())
+            && spec.layout != "dagre"
+        {
+            return Err(Error::Diagram(
+                "dagre spacing knobs require layout \"dagre\"".to_string(),
+            ));
+        }
+        if (spacing.elk_node_between_layers.is_some()
+            || spacing.elk_edge_node_between_layers.is_some())
+            && spec.layout != "elk"
+        {
+            return Err(Error::Diagram(
+                "ELK spacing knobs require layout \"elk\"".to_string(),
+            ));
+        }
+    }
     if spec.vars.len() > 20 {
         return Err(Error::Diagram("too many vars (max 20)".to_string()));
     }
@@ -940,13 +1044,11 @@ fn validate_graph(spec: &DiagramSpec) -> Result<()> {
             }
         }
         if let Some(shape) = &node.shape
-            && !matches!(
-                shape.as_str(),
-                "rectangle" | "document" | "diamond" | "cylinder" | "cloud" | "person"
-            )
+            && !SHAPES.contains(&shape.as_str())
         {
             return Err(Error::Diagram(format!(
-                "unsupported node shape {shape:?}; use rectangle, document, diamond, cylinder, cloud or person"
+                "unsupported node shape {shape:?}; use one of {}",
+                SHAPES.join(", ")
             )));
         }
     }
@@ -979,13 +1081,27 @@ fn validate_graph(spec: &DiagramSpec) -> Result<()> {
                 group.id
             )));
         }
-        if let Some(direction) = &group.direction
-            && !matches!(direction.as_str(), "right" | "down" | "left" | "up")
+        if let Some(parent) = &group.parent
+            && !group_ids.contains(parent.as_str())
         {
             return Err(Error::Diagram(format!(
-                "group {:?} has unsupported direction {direction:?}; use right, down, left or up",
+                "group {:?} references unknown parent group {parent:?}",
                 group.id
             )));
+        }
+        if let Some(direction) = &group.direction {
+            if !matches!(direction.as_str(), "right" | "down" | "left" | "up") {
+                return Err(Error::Diagram(format!(
+                    "group {:?} has unsupported direction {direction:?}; use right, down, left or up",
+                    group.id
+                )));
+            }
+            if spec.layout != "tala" {
+                return Err(Error::Diagram(format!(
+                    "group {:?} sets direction, which only TALA honours; use layout \"tala\"",
+                    group.id
+                )));
+            }
         }
         for (name, value) in [("width", &group.width), ("height", &group.height)] {
             if let Some(value) = value {
@@ -1005,6 +1121,42 @@ fn validate_graph(spec: &DiagramSpec) -> Result<()> {
                     "node {id:?} belongs to more than one group"
                 )));
             }
+        }
+    }
+    validate_group_nesting(&spec.groups)?;
+    Ok(())
+}
+
+fn validate_group_nesting(groups: &[Group]) -> Result<()> {
+    let by_id = groups
+        .iter()
+        .map(|group| (group.id.as_str(), group))
+        .collect::<HashMap<_, _>>();
+    for group in groups {
+        let mut depth = 1;
+        let mut current = group;
+        let mut seen = HashSet::from([group.id.as_str()]);
+        while let Some(parent) = current.parent.as_deref() {
+            let Some(parent_group) = by_id.get(parent) else {
+                return Err(Error::Diagram(format!(
+                    "group {:?} references unknown parent group {parent:?}",
+                    current.id
+                )));
+            };
+            if !seen.insert(parent) {
+                return Err(Error::Diagram(format!(
+                    "group nesting cycle at {:?}",
+                    current.id
+                )));
+            }
+            depth += 1;
+            if depth > MAX_GROUP_DEPTH {
+                return Err(Error::Diagram(format!(
+                    "group nesting is deeper than {MAX_GROUP_DEPTH} levels at {:?}",
+                    group.id
+                )));
+            }
+            current = parent_group;
         }
     }
     Ok(())
@@ -1326,8 +1478,33 @@ pub fn d2_source(spec: &DiagramSpec, theme: &DiagramTheme) -> Result<String> {
 }
 
 fn ensure_source_allowlist(source: &str) -> Result<()> {
+    let mut block_pipes = 0;
     for line in source.lines() {
         let trimmed = line.trim_start();
+        if block_pipes > 0 {
+            let pipes = trimmed
+                .chars()
+                .take_while(|character| *character == '|')
+                .count();
+            if pipes >= block_pipes {
+                block_pipes = 0;
+            }
+            continue;
+        }
+        let trimmed_end = line.trim_end();
+        for tag in ["|md", "|latex", "|tex"] {
+            if let Some(before) = trimmed_end.strip_suffix(tag) {
+                block_pipes = 1 + before
+                    .chars()
+                    .rev()
+                    .take_while(|character| *character == '|')
+                    .count();
+                break;
+            }
+        }
+        if block_pipes > 0 {
+            continue;
+        }
         for forbidden in ["layers:", "scenarios:", "steps:", "animate"] {
             if trimmed.starts_with(forbidden) {
                 return Err(Error::Diagram(format!(
@@ -1340,7 +1517,10 @@ fn ensure_source_allowlist(source: &str) -> Result<()> {
 }
 
 fn sequence_source(spec: &DiagramSpec, out: &mut String) -> Result<()> {
-    out.push_str("shape: sequence_diagram\n");
+    // v0.12 `layout: sequence` with numbering off keeps the v0.9 message
+    // order and look while avoiding the legacy `sequence_diagram` shape.
+    out.push_str("layout: sequence\nlayout.numbered: false\n");
+    let format = label_format(spec);
     let keys = spec
         .actors
         .iter()
@@ -1348,26 +1528,43 @@ fn sequence_source(spec: &DiagramSpec, out: &mut String) -> Result<()> {
         .map(|(index, actor)| (actor.id.as_str(), format!("a{index}")))
         .collect::<HashMap<_, _>>();
     for actor in &spec.actors {
-        out.push_str(&format!(
-            "{}: {}\n",
-            keys[actor.id.as_str()],
-            d2_quote(&actor.label)
-        ));
+        let key = &keys[actor.id.as_str()];
+        if format == "plain" {
+            out.push_str(&format!("{key}: {}\n", d2_quote(&actor.label)));
+        } else {
+            block_label(out, "", &format!("{key}: "), format, &actor.label, "")?;
+        }
     }
     for message in &spec.messages {
-        out.push_str(&format!(
-            "{} -> {}: {}\n",
-            keys[message.from.as_str()],
-            keys[message.to.as_str()],
-            d2_quote(&message.label)
-        ));
+        let from = &keys[message.from.as_str()];
+        let to = &keys[message.to.as_str()];
+        if format == "plain" {
+            out.push_str(&format!("{from} -> {to}: {}\n", d2_quote(&message.label)));
+        } else {
+            block_label(
+                out,
+                "",
+                &format!("{from} -> {to}: "),
+                format,
+                &message.label,
+                "",
+            )?;
+        }
     }
     for note in &spec.notes {
-        out.push_str(&format!(
-            "{}: {{ note: {} }}\n",
-            keys[note.actor.as_str()],
-            d2_quote(&note.label)
-        ));
+        let key = &keys[note.actor.as_str()];
+        if format == "plain" {
+            out.push_str(&format!("{key}: {{ note: {} }}\n", d2_quote(&note.label)));
+        } else {
+            block_label(
+                out,
+                "",
+                &format!("{key}: {{ note: "),
+                format,
+                &note.label,
+                " }",
+            )?;
+        }
     }
     Ok(())
 }
@@ -1375,6 +1572,7 @@ fn sequence_source(spec: &DiagramSpec, out: &mut String) -> Result<()> {
 fn class_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> Result<()> {
     write_imports_vars(spec, out);
     out.push_str(&format!("direction: {}\n", diagram_direction(spec)));
+    let format = label_format(spec);
     let keys = spec
         .classes
         .iter()
@@ -1382,11 +1580,17 @@ fn class_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> R
         .map(|(index, class)| (class.id.as_str(), format!("c{index}")))
         .collect::<HashMap<_, _>>();
     for class in &spec.classes {
-        out.push_str(&format!(
-            "{}: {} {{\n  shape: class\n",
-            keys[class.id.as_str()],
-            d2_quote(&class.label)
-        ));
+        let key = &keys[class.id.as_str()];
+        if format == "plain" {
+            out.push_str(&format!(
+                "{key}: {} {{\n  shape: class\n",
+                d2_quote(&class.label)
+            ));
+        } else {
+            out.push_str(&format!("{key}: {{\n"));
+            block_label(out, "  ", "label: ", format, &class.label, "")?;
+            out.push_str("  shape: class\n");
+        }
         for field in &class.fields {
             let (key, value) = split_member(field);
             out.push_str(&format!("  {}: {}\n", d2_quote(key), d2_quote(value)));
@@ -1403,7 +1607,8 @@ fn class_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> R
             &keys[edge.from.as_str()],
             &keys[edge.to.as_str()],
             edge,
-        );
+            format,
+        )?;
     }
     apply_graph_style(spec, theme, out);
     Ok(())
@@ -1412,6 +1617,7 @@ fn class_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> R
 fn erd_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> Result<()> {
     write_imports_vars(spec, out);
     out.push_str(&format!("direction: {}\n", diagram_direction(spec)));
+    let format = label_format(spec);
     let keys = spec
         .tables
         .iter()
@@ -1419,11 +1625,17 @@ fn erd_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> Res
         .map(|(index, table)| (table.id.as_str(), format!("t{index}")))
         .collect::<HashMap<_, _>>();
     for table in &spec.tables {
-        out.push_str(&format!(
-            "{}: {} {{\n  shape: sql_table\n",
-            keys[table.id.as_str()],
-            d2_quote(&table.label)
-        ));
+        let key = &keys[table.id.as_str()];
+        if format == "plain" {
+            out.push_str(&format!(
+                "{key}: {} {{\n  shape: sql-table\n",
+                d2_quote(&table.label)
+            ));
+        } else {
+            out.push_str(&format!("{key}: {{\n"));
+            block_label(out, "  ", "label: ", format, &table.label, "")?;
+            out.push_str("  shape: sql-table\n");
+        }
         for column in &table.columns {
             let constraint = column
                 .constraint
@@ -1448,7 +1660,7 @@ fn erd_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> Res
     for edge in &spec.edges {
         let from = table_reference(&edge.from, &keys);
         let to = table_reference(&edge.to, &keys);
-        write_edge(out, &from, &to, edge);
+        write_edge(out, &from, &to, edge, format)?;
     }
     apply_graph_style(spec, theme, out);
     Ok(())
@@ -1456,6 +1668,7 @@ fn erd_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> Res
 
 fn graph_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> Result<()> {
     write_imports_vars(spec, out);
+    let format = label_format(spec);
     let node_keys = spec
         .nodes
         .iter()
@@ -1468,8 +1681,20 @@ fn graph_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> R
         .enumerate()
         .map(|(index, group)| (group.id.as_str(), format!("g{index}")))
         .collect::<HashMap<_, _>>();
+    let groups_by_id = spec
+        .groups
+        .iter()
+        .map(|group| (group.id.as_str(), group))
+        .collect::<HashMap<_, _>>();
+    let mut group_children = HashMap::<Option<&str>, Vec<&Group>>::new();
+    for group in &spec.groups {
+        group_children
+            .entry(group.parent.as_deref())
+            .or_default()
+            .push(group);
+    }
     if spec.kind == "sequence" {
-        out.push_str("shape: sequence_diagram\n");
+        out.push_str("layout: sequence\nlayout.numbered: false\n");
     } else {
         out.push_str(&format!("direction: {}\n", diagram_direction(spec)));
     }
@@ -1489,32 +1714,18 @@ fn graph_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> R
         for node in &group.nodes {
             grouped.insert(node.as_str(), group.id.as_str());
         }
-        out.push_str(&format!(
-            "{}: {} {{\n",
-            group_keys[group.id.as_str()],
-            d2_quote(&group.label)
-        ));
-        if let Some(direction) = &group.direction {
-            out.push_str(&format!("  direction: {direction}\n"));
-        }
-        for (name, value) in [("width", &group.width), ("height", &group.height)] {
-            if let Some(value) = value {
-                out.push_str(&format!("  {name}: {value}\n"));
-            }
-        }
-        for node in &group.nodes {
-            let Some(node_spec) = spec.nodes.iter().find(|candidate| &candidate.id == node) else {
-                continue;
-            };
-            write_node(
-                out,
-                "  ",
-                &node_keys[node_spec.id.as_str()],
-                node_spec,
-                spec.node_meta.get(&node_spec.id),
-            );
-        }
-        out.push_str("}\n");
+    }
+    for group in group_children.get(&None).into_iter().flatten() {
+        write_group(
+            out,
+            "",
+            group,
+            spec,
+            &node_keys,
+            &group_keys,
+            &group_children,
+            format,
+        )?;
     }
     for node in &spec.nodes {
         if grouped.contains_key(node.id.as_str()) {
@@ -1526,18 +1737,98 @@ fn graph_source(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) -> R
             &node_keys[node.id.as_str()],
             node,
             spec.node_meta.get(&node.id),
-        );
+            format,
+        )?;
     }
     write_class_styles(spec, out);
     for edge in &spec.edges {
         write_edge(
             out,
-            &d2_reference(edge.from.as_str(), &node_keys, &group_keys, &grouped),
-            &d2_reference(edge.to.as_str(), &node_keys, &group_keys, &grouped),
+            &d2_reference(
+                edge.from.as_str(),
+                &node_keys,
+                &group_keys,
+                &grouped,
+                &groups_by_id,
+            ),
+            &d2_reference(
+                edge.to.as_str(),
+                &node_keys,
+                &group_keys,
+                &grouped,
+                &groups_by_id,
+            ),
             edge,
-        );
+            format,
+        )?;
     }
     apply_graph_style(spec, theme, out);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_group(
+    out: &mut String,
+    indent: &str,
+    group: &Group,
+    spec: &DiagramSpec,
+    node_keys: &HashMap<&str, String>,
+    group_keys: &HashMap<&str, String>,
+    group_children: &HashMap<Option<&str>, Vec<&Group>>,
+    format: &str,
+) -> Result<()> {
+    let key = &group_keys[group.id.as_str()];
+    if format == "plain" {
+        out.push_str(&format!("{indent}{key}: {} {{\n", d2_quote(&group.label)));
+    } else {
+        out.push_str(&format!("{indent}{key}: {{\n"));
+        block_label(
+            out,
+            &format!("{indent}  "),
+            "label: ",
+            format,
+            &group.label,
+            "",
+        )?;
+    }
+    if let Some(direction) = &group.direction {
+        out.push_str(&format!("{indent}  direction: {direction}\n"));
+    }
+    for (name, value) in [("width", &group.width), ("height", &group.height)] {
+        if let Some(value) = value {
+            out.push_str(&format!("{indent}  {name}: {value}\n"));
+        }
+    }
+    for child in group_children
+        .get(&Some(group.id.as_str()))
+        .into_iter()
+        .flatten()
+    {
+        write_group(
+            out,
+            &format!("{indent}  "),
+            child,
+            spec,
+            node_keys,
+            group_keys,
+            group_children,
+            format,
+        )?;
+    }
+    for node in &group.nodes {
+        let Some(node_spec) = spec.nodes.iter().find(|candidate| &candidate.id == node) else {
+            continue;
+        };
+        write_node(
+            out,
+            &format!("{indent}  "),
+            &node_keys[node_spec.id.as_str()],
+            node_spec,
+            spec.node_meta.get(&node_spec.id),
+            format,
+        )?;
+    }
+    out.push_str(&format!("{indent}}}\n"));
     Ok(())
 }
 
@@ -1575,13 +1866,21 @@ fn write_class_styles(spec: &DiagramSpec, out: &mut String) {
     out.push_str("}\n");
 }
 
-fn write_node(out: &mut String, indent: &str, key: &str, node: &Node, meta: Option<&NodeMeta>) {
+fn write_node(
+    out: &mut String,
+    indent: &str,
+    key: &str,
+    node: &Node,
+    meta: Option<&NodeMeta>,
+    format: &str,
+) -> Result<()> {
     let label = if node.label_lines.is_empty() {
         node.label.clone()
     } else {
         node.label_lines.join("\n")
     };
-    let has_block = node.shape.is_some()
+    let has_block = format != "plain"
+        || node.shape.is_some()
         || meta.is_some_and(|meta| {
             meta.tooltip.is_some()
                 || meta.link.is_some()
@@ -1591,9 +1890,14 @@ fn write_node(out: &mut String, indent: &str, key: &str, node: &Node, meta: Opti
                 || meta.height.is_some()
         });
     if has_block {
-        out.push_str(&format!("{indent}{key}: {} {{\n", d2_quote(&label)));
+        if format == "plain" {
+            out.push_str(&format!("{indent}{key}: {} {{\n", d2_quote(&label)));
+        } else {
+            out.push_str(&format!("{indent}{key}: {{\n"));
+            block_label(out, &format!("{indent}  "), "label: ", format, &label, "")?;
+        }
         if let Some(shape) = &node.shape {
-            out.push_str(&format!("{indent}  shape: {shape}\n"));
+            out.push_str(&format!("{indent}  shape: {}\n", d2_shape(shape)));
         }
         if let Some(meta) = meta {
             if let Some(tooltip) = &meta.tooltip {
@@ -1618,19 +1922,15 @@ fn write_node(out: &mut String, indent: &str, key: &str, node: &Node, meta: Opti
     } else {
         out.push_str(&format!("{indent}{key}: {}\n", d2_quote(&label)));
     }
+    Ok(())
 }
 
-fn write_edge(out: &mut String, from: &str, to: &str, edge: &Edge) {
+fn write_edge(out: &mut String, from: &str, to: &str, edge: &Edge, format: &str) -> Result<()> {
     let connection = if edge.arrowhead.as_deref() == Some("none") {
         format!("{from} -- {to}")
     } else {
         format!("{from} -> {to}")
     };
-    let label = edge
-        .label
-        .as_deref()
-        .map(|label| format!(": {}", d2_quote(label)))
-        .unwrap_or_default();
     let mut style = String::new();
     if let Some(arrowhead) = &edge.arrowhead
         && arrowhead != "none"
@@ -1641,11 +1941,28 @@ fn write_edge(out: &mut String, from: &str, to: &str, edge: &Edge) {
     if edge.line.as_deref() == Some("dashed") {
         style.push_str("  style.stroke-dash: 4\n");
     }
+    if format != "plain"
+        && let Some(label) = edge.label.as_deref().filter(|label| !label.is_empty())
+    {
+        let suffix = if style.is_empty() { "" } else { " {" };
+        block_label(out, "", &format!("{connection}: "), format, label, suffix)?;
+        if !style.is_empty() {
+            out.push_str(&style);
+            out.push_str("}\n");
+        }
+        return Ok(());
+    }
+    let label = edge
+        .label
+        .as_deref()
+        .map(|label| format!(": {}", d2_quote(label)))
+        .unwrap_or_default();
     if style.is_empty() {
         out.push_str(&format!("{connection}{label}\n"));
     } else {
         out.push_str(&format!("{connection}{label} {{\n{style}}}\n"));
     }
+    Ok(())
 }
 
 fn apply_graph_style(spec: &DiagramSpec, theme: &DiagramTheme, out: &mut String) {
@@ -1690,18 +2007,34 @@ fn d2_reference(
     node_keys: &HashMap<&str, String>,
     group_keys: &HashMap<&str, String>,
     grouped: &HashMap<&str, &str>,
+    groups_by_id: &HashMap<&str, &Group>,
 ) -> String {
     let key = node_keys.get(id).cloned().unwrap_or_else(|| d2_key(id));
     match grouped.get(id) {
         Some(group) => {
-            let group = group_keys
-                .get(group)
-                .cloned()
-                .unwrap_or_else(|| d2_key(group));
-            format!("{group}.{key}")
+            let path = group_path(group, group_keys, groups_by_id);
+            format!("{path}.{key}")
         }
         None => key,
     }
+}
+
+/// Full D2 path for a container, walking `parent` links outermost first.
+fn group_path(
+    id: &str,
+    group_keys: &HashMap<&str, String>,
+    groups_by_id: &HashMap<&str, &Group>,
+) -> String {
+    let mut parts = Vec::new();
+    let mut current = Some(id);
+    while let Some(id) = current {
+        parts.push(group_keys.get(id).cloned().unwrap_or_else(|| d2_key(id)));
+        current = groups_by_id
+            .get(id)
+            .and_then(|group| group.parent.as_deref());
+    }
+    parts.reverse();
+    parts.join(".")
 }
 
 fn d2_key(id: &str) -> String {
@@ -1729,6 +2062,61 @@ fn d2_quote(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// Spec shape spelling to the canonical D2 shape name.
+fn d2_shape(shape: &str) -> &str {
+    match shape {
+        "stored_data" => "stored-data",
+        other => other,
+    }
+}
+
+fn label_format(spec: &DiagramSpec) -> &str {
+    spec.label_format.as_deref().unwrap_or("plain")
+}
+
+/// Write a D2 block-string label (`|md` / `|latex`) with the content indented
+/// under it. The pipe delimiter grows when the content itself has lines that
+/// start with `|` (for example a Markdown table row).
+fn block_label(
+    out: &mut String,
+    indent: &str,
+    prefix: &str,
+    format: &str,
+    value: &str,
+    suffix: &str,
+) -> Result<()> {
+    let tag = match format {
+        "markdown" => "md",
+        "math" => "latex",
+        other => {
+            return Err(Error::Diagram(format!(
+                "label_format {other:?} has no block-string syntax"
+            )));
+        }
+    };
+    let leading_pipes = value
+        .lines()
+        .map(|line| {
+            line.trim_start()
+                .chars()
+                .take_while(|character| *character == '|')
+                .count()
+        })
+        .max()
+        .unwrap_or(0);
+    let delimiter = "|".repeat(leading_pipes + 1);
+    out.push_str(&format!("{indent}{prefix}{delimiter}{tag}\n"));
+    for line in value.lines() {
+        if line.trim().is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str(&format!("{indent}  {line}\n"));
+        }
+    }
+    out.push_str(&format!("{indent}{delimiter}{suffix}\n"));
+    Ok(())
 }
 
 pub fn postprocess_svg(
@@ -2321,6 +2709,8 @@ mod tests {
             imports: Vec::new(),
             class_styles: BTreeMap::new(),
             sketch: false,
+            label_format: None,
+            spacing: None,
             nodes: vec![
                 Node {
                     id: "src".to_string(),
@@ -2454,7 +2844,8 @@ mod tests {
         }];
         let source = d2_source(&spec, &DiagramTheme::default()).expect("sequence");
 
-        assert!(source.contains("shape: sequence_diagram"));
+        assert!(source.contains("layout: sequence"));
+        assert!(source.contains("layout.numbered: false"));
         assert!(source.contains(" -> "));
     }
 
@@ -2485,7 +2876,7 @@ mod tests {
         }];
         let source = d2_source(&spec, &DiagramTheme::default()).expect("sequence");
 
-        assert!(source.contains("shape: sequence_diagram"));
+        assert!(source.contains("layout: sequence"));
         assert!(source.contains("a0: \"Client\""));
         assert!(source.contains("a0 -> a1: \"SYN\""));
         assert!(source.contains("note: \"seq = x\""));
@@ -2561,7 +2952,7 @@ mod tests {
         }];
         let source = d2_source(&spec, &DiagramTheme::default()).expect("erd");
 
-        assert!(source.contains("shape: sql_table"));
+        assert!(source.contains("shape: sql-table"));
         assert!(source.contains("constraint: primary_key"));
         assert!(source.contains("t1.customer_id -> t0.id"));
         assert!(source.contains("target-arrowhead.shape: cf-many"));
@@ -2657,6 +3048,7 @@ mod tests {
             id: "g1".to_string(),
             label: "Worker".to_string(),
             nodes: vec!["src".to_string()],
+            parent: None,
             direction: Some("down".to_string()),
             width: Some("160".to_string()),
             height: Some("120".to_string()),
@@ -2812,5 +3204,176 @@ mod tests {
     fn inline_diagram_blocks_are_rejected() {
         let error = ensure_no_inline_diagrams("```diagram\n{}\n```\n").expect_err("reject");
         assert!(error.to_string().contains("inline diagram"));
+    }
+
+    #[test]
+    fn every_documented_shape_is_accepted_and_unknown_shapes_are_rejected() {
+        let mut spec = spec();
+        for shape in SHAPES {
+            spec.nodes[0].shape = Some((*shape).to_string());
+            assert!(validate_spec(&spec).is_ok(), "{shape}");
+        }
+        spec.nodes[0].shape = Some("timeline".to_string());
+        let error = validate_spec(&spec).expect_err("unknown shape");
+        assert!(error.to_string().contains("unsupported node shape"));
+    }
+
+    #[test]
+    fn stored_data_is_emitted_with_its_canonical_d2_name() {
+        let mut spec = spec();
+        spec.nodes[0].shape = Some("stored_data".to_string());
+        let source = d2_source(&spec, &DiagramTheme::default()).expect("d2");
+        assert!(source.contains("shape: stored-data"), "{source}");
+        assert!(!source.contains("shape: stored_data"), "{source}");
+    }
+
+    #[test]
+    fn nested_groups_emit_nested_containers_and_qualified_edges() {
+        let mut spec = spec();
+        spec.groups = vec![
+            Group {
+                id: "outer".to_string(),
+                label: "Outer".to_string(),
+                ..Group::default()
+            },
+            Group {
+                id: "inner".to_string(),
+                label: "Inner".to_string(),
+                nodes: vec!["src".to_string()],
+                parent: Some("outer".to_string()),
+                direction: Some("down".to_string()),
+                ..Group::default()
+            },
+        ];
+        spec.nodes[0].group = Some("inner".to_string());
+        let source = d2_source(&spec, &DiagramTheme::default()).expect("d2");
+
+        let outer = source.find("g0: \"Outer\" {").expect("outer container");
+        let inner = source.find("g1: \"Inner\" {").expect("inner container");
+        assert!(outer < inner, "{source}");
+        assert!(source[inner..].contains("direction: down"), "{source}");
+        assert!(source.contains("g0.g1.n0 -> n1"), "{source}");
+    }
+
+    #[test]
+    fn nested_group_depth_and_cycles_are_rejected() {
+        let mut spec = spec();
+        let mut groups = Vec::new();
+        for index in 0..=MAX_GROUP_DEPTH {
+            groups.push(Group {
+                id: format!("g{index}"),
+                label: format!("G{index}"),
+                parent: (index > 0).then(|| format!("g{}", index - 1)),
+                ..Group::default()
+            });
+        }
+        spec.groups = groups;
+        let error = validate_spec(&spec).expect_err("too deep");
+        assert!(error.to_string().contains("nesting"), "{error}");
+
+        spec.groups = vec![
+            Group {
+                id: "a".to_string(),
+                label: "A".to_string(),
+                parent: Some("b".to_string()),
+                ..Group::default()
+            },
+            Group {
+                id: "b".to_string(),
+                label: "B".to_string(),
+                parent: Some("a".to_string()),
+                ..Group::default()
+            },
+        ];
+        let error = validate_spec(&spec).expect_err("cycle");
+        assert!(error.to_string().contains("cycle"), "{error}");
+    }
+
+    #[test]
+    fn group_direction_requires_tala() {
+        let mut spec = spec();
+        spec.layout = "dagre".to_string();
+        spec.groups = vec![Group {
+            id: "g1".to_string(),
+            label: "Worker".to_string(),
+            direction: Some("down".to_string()),
+            ..Group::default()
+        }];
+        let error = validate_spec(&spec).expect_err("direction needs TALA");
+        assert!(error.to_string().contains("TALA"), "{error}");
+    }
+
+    #[test]
+    fn label_format_markdown_and_math_emit_block_strings() {
+        let mut spec = spec();
+        spec.label_format = Some("markdown".to_string());
+        spec.nodes[0].label = "**Bold**".to_string();
+        let source = d2_source(&spec, &DiagramTheme::default()).expect("markdown");
+        assert!(source.contains("|md"), "{source}");
+        assert!(source.contains("  **Bold**"), "{source}");
+
+        spec.label_format = Some("math".to_string());
+        spec.nodes[0].label = "x^2 + y^2".to_string();
+        let source = d2_source(&spec, &DiagramTheme::default()).expect("math");
+        assert!(source.contains("|latex"), "{source}");
+        assert!(source.contains("  x^2 + y^2"), "{source}");
+    }
+
+    #[test]
+    fn label_format_rejects_invalid_values() {
+        let mut spec = spec();
+        spec.label_format = Some("html".to_string());
+        assert!(validate_spec(&spec).is_err());
+    }
+
+    #[test]
+    fn label_format_grows_the_block_delimiter_for_pipe_lines() {
+        let mut spec = spec();
+        spec.label_format = Some("markdown".to_string());
+        spec.nodes[0].label = "first\n| second\n|| third".to_string();
+        let source = d2_source(&spec, &DiagramTheme::default()).expect("markdown");
+        assert!(source.contains("|||md"), "{source}");
+        assert!(source.contains("  | second"), "{source}");
+        assert!(source.contains("  || third"), "{source}");
+    }
+
+    #[test]
+    fn block_label_content_is_not_mistaken_for_a_forbidden_directive() {
+        let mut spec = spec();
+        spec.label_format = Some("markdown".to_string());
+        spec.nodes[0].label = "steps: one\nlayers: two".to_string();
+        let source = d2_source(&spec, &DiagramTheme::default()).expect("markdown");
+        assert!(source.contains("steps: one"), "{source}");
+    }
+
+    #[test]
+    fn spacing_is_validated_against_the_selected_layout() {
+        let mut spec = spec();
+        spec.spacing = Some(Spacing {
+            pad: Some(40),
+            ..Spacing::default()
+        });
+        assert!(validate_spec(&spec).is_ok());
+
+        spec.spacing = Some(Spacing {
+            dagre_nodesep: Some(80),
+            ..Spacing::default()
+        });
+        assert!(validate_spec(&spec).is_err(), "dagre knob under TALA");
+        spec.layout = "dagre".to_string();
+        assert!(validate_spec(&spec).is_ok());
+
+        spec.layout = "elk".to_string();
+        spec.spacing = Some(Spacing {
+            elk_node_between_layers: Some(90),
+            ..Spacing::default()
+        });
+        assert!(validate_spec(&spec).is_ok());
+
+        spec.spacing = Some(Spacing {
+            pad: Some(10_000),
+            ..Spacing::default()
+        });
+        assert!(validate_spec(&spec).is_err());
     }
 }

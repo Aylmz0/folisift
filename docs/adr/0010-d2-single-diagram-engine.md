@@ -72,3 +72,11 @@ sequence diagrams. D2 covers the whole diagram range with one pinned binary.
 - `docs/agents/opencode-guide.md` defines the host loop and allowlist.
 - `docs/plans/2026-10-29-d2-pipeline-and-opencode-automation.md` defines the
   implementation and acceptance criteria.
+
+## Amendment 2026-12-21
+
+The pinned D2 release moved from `v0.9.0` to `v0.12.0` (issue #5). Nothing in
+the decision above changes: D2 remains the only external diagram engine, it
+still runs only in the CLI authoring step, and the MCP server and `build` never
+execute it. `scripts/fetch-d2.sh` records the verified release checksums;
+`docs/install.md` lists them.

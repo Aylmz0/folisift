@@ -17,7 +17,7 @@ The archive contains:
 ```text
 folisift              # CLI and MCP server
 libpdfium.so          # source PDF/text extraction
-d2                    # pinned v0.9.0, authoring only
+d2                    # pinned v0.12.0, authoring only
 models/               # int8 model2vec model for local semantic links
 LICENSE
 D2-LICENSE.txt
@@ -97,7 +97,15 @@ Requirements:
 
 - Rust 1.92+
 - PDFium for source parsing: `libpdfium.so`, `libpdfium.dylib` or `pdfium.dll`
-- D2 v0.9.0 only for `diagram build`; `scripts/fetch-d2.sh` stages it
+- D2 v0.12.0 only for `diagram build`; `scripts/fetch-d2.sh` stages it
+
+The pinned D2 release is `v0.12.0`. `scripts/fetch-d2.sh` verifies the GitHub
+release checksum before staging it under `target/package/d2-v0.12.0/`:
+
+| Platform | Asset | SHA-256 |
+|---|---|---|
+| Linux amd64 | `d2-v0.12.0-linux-amd64.tar.gz` | `8daa31858e841345798c8b1ab54ef815f07b3f4318f39e764784d23178124001` |
+| Linux arm64 | `d2-v0.12.0-linux-arm64.tar.gz` | `fe0223eaa34336154766bbf945507cab79abfc91c8ad0f9a94f08fd4ec8d1ef5` |
 
 ```bash
 cargo build --release
@@ -135,7 +143,7 @@ make package
 ```
 
 `make package` requires `FOLISIFT_D2` or a staged
-`target/package/d2-v0.9.0/bin/d2`. It also requires the int8 semantic model
+`target/package/d2-v0.12.0/bin/d2`. It also requires the int8 semantic model
 The model may live in the package sidecar, `~/.local/lib/folisift/models`,
 `~/.local/share/folisift/models`, `$XDG_DATA_HOME/folisift/models`, the
 workspace, or `FOLISIFT_MODEL_DIR`. Generate the development copy with:

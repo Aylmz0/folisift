@@ -3,11 +3,11 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-VERSION="v0.9.0"
+VERSION="v0.12.0"
 ARCH="$(uname -m)"
 case "$ARCH" in
-  x86_64|amd64) ASSET="d2-${VERSION}-linux-amd64.tar.gz"; SUM="5669ddc46b99e942cc96078f4a4e36d5e62103348f4c05179ede27802fdd87a9" ;;
-  aarch64|arm64) ASSET="d2-${VERSION}-linux-arm64.tar.gz"; SUM="ac2c028697199479acb321db1e3d68caee9f2ba492ed73caa3cd13f3829bf913" ;;
+  x86_64|amd64) ASSET="d2-${VERSION}-linux-amd64.tar.gz"; SUM="8daa31858e841345798c8b1ab54ef815f07b3f4318f39e764784d23178124001" ;;
+  aarch64|arm64) ASSET="d2-${VERSION}-linux-arm64.tar.gz"; SUM="fe0223eaa34336154766bbf945507cab79abfc91c8ad0f9a94f08fd4ec8d1ef5" ;;
   *) echo "unsupported architecture: $ARCH" >&2; exit 1 ;;
 esac
 

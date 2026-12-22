@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -5362,9 +5364,50 @@ fn diagram_schema() -> String {
             "imports": {"type": "array", "maxItems": 8, "items": {"type": "string"}},
             "class_styles": {"type": "object"},
             "sketch": {"type": "boolean", "default": false},
-            "nodes": {"type": "array", "minItems": 1, "maxItems": 24},
+            "label_format": {"enum": ["plain", "markdown", "math"], "default": "plain"},
+            "spacing": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "pad": {"type": "integer", "minimum": 0, "maximum": 200},
+                    "dagre_nodesep": {"type": "integer", "minimum": 0, "maximum": 500},
+                    "dagre_edgesep": {"type": "integer", "minimum": 0, "maximum": 500},
+                    "elk_node_between_layers": {"type": "integer", "minimum": 0, "maximum": 500},
+                    "elk_edge_node_between_layers": {"type": "integer", "minimum": 0, "maximum": 500}
+                }
+            },
+            "nodes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 24,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "label": {"type": "string"},
+                        "label_lines": {"type": "array", "maxItems": 4, "items": {"type": "string"}},
+                        "group": {"type": "string"},
+                        "shape": {"enum": diagram::SHAPES}
+                    }
+                }
+            },
             "edges": {"type": "array", "maxItems": 40},
-            "groups": {"type": "array"}
+            "groups": {
+                "type": "array",
+                "maxItems": 12,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "label": {"type": "string"},
+                        "nodes": {"type": "array", "items": {"type": "string"}},
+                        "parent": {"type": "string"},
+                        "direction": {"enum": ["right", "down", "left", "up"]},
+                        "width": {"type": "string"},
+                        "height": {"type": "string"}
+                    }
+                }
+            }
         },
         "additionalProperties": false
     }))
@@ -7517,5 +7560,24 @@ mod tests {
         let normalized = normalize_output_schema(bare.as_object().expect("schema"));
         let value = serde_json::Value::Object(normalized);
         assert_eq!(value["type"], "object", "{value}");
+    }
+
+    #[test]
+    fn diagram_schema_lists_v012_capabilities() {
+        let schema: serde_json::Value =
+            serde_json::from_str(&super::diagram_schema()).expect("schema");
+        let properties = &schema["properties"];
+        assert_eq!(
+            properties["label_format"]["enum"],
+            serde_json::json!(["plain", "markdown", "math"])
+        );
+        let shapes = properties["nodes"]["items"]["properties"]["shape"]["enum"]
+            .as_array()
+            .expect("shape enum");
+        for shape in ["queue", "hexagon", "c4-person", "stored_data"] {
+            assert!(shapes.contains(&serde_json::json!(shape)), "{shape}");
+        }
+        assert!(properties["spacing"]["properties"]["pad"].is_object());
+        assert!(properties["groups"]["items"]["properties"]["parent"].is_object());
     }
 }
