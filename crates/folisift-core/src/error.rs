@@ -20,8 +20,12 @@ pub enum Error {
     #[error("invalid guide config {path}: {message}")]
     Config { path: PathBuf, message: String },
 
-    #[error("path escapes the workspace: {path}")]
-    PathEscape { path: PathBuf },
+    #[error(
+        "path escapes the workspace root {root}: {path}. Next: move or copy the file under \
+         {root}/sources/ (read-only) or rerun with `--root <dir>` for a directory that contains \
+         it; writes stay under guides/, output/ and data/"
+    )]
+    PathEscape { root: PathBuf, path: PathBuf },
 
     #[error("writes are not allowed under {path}; writable roots are guides/, output/ and data/")]
     ReadOnly { path: PathBuf },
