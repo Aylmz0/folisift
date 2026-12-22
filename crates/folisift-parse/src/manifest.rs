@@ -353,10 +353,10 @@ impl CoverageManifest {
             match row.status {
                 CoverageStatus::Missing => blockers.push(format!("missing: {}", row.heading)),
                 CoverageStatus::Excluded
-                    if !row
+                    if row
                         .reason
                         .as_deref()
-                        .is_some_and(|reason| !reason.trim().is_empty()) =>
+                        .is_none_or(|reason| reason.trim().is_empty()) =>
                 {
                     blockers.push(format!("excluded without reason: {}", row.heading));
                 }
