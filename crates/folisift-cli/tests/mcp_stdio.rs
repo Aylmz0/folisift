@@ -491,3 +491,149 @@ fn mcp_profile_inventory_matches_capabilities() {
         );
     }
 }
+
+fn list_all_tools(root: &std::path::Path) -> Vec<serde_json::Value> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_folisift"))
+        .arg("mcp")
+        .arg("--root")
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn folisift mcp");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "schema-compliance", "version": "0"}
+            }
+        })
+    )
+    .expect("initialize");
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .expect("initialized");
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    )
+    .expect("tools/list");
+    stdin.flush().expect("flush");
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("initialize response");
+    line.clear();
+    reader.read_line(&mut line).expect("tools response");
+    let response: serde_json::Value = serde_json::from_str(&line).expect("tools JSON");
+    child.kill().expect("kill");
+    child.wait().expect("wait");
+    response["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .clone()
+}
+
+/// MCP 2025-06-18 requires an object `inputSchema` and, when provided, an
+/// object `outputSchema`. Strict AGY/Gemini converters also reject Draft
+/// 2020-12 nullable type arrays and non-standard numeric formats.
+#[test]
+fn mcp_tool_schemas_follow_mcp_2025_06_18() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(root.path().join("guides")).expect("guides");
+    std::fs::create_dir_all(root.path().join("sources")).expect("sources");
+    let tools = list_all_tools(root.path());
+    assert_eq!(tools.len(), 43);
+    for tool in &tools {
+        let name = tool["name"].as_str().expect("tool name");
+        let input = tool["inputSchema"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name}: inputSchema missing"));
+        assert_eq!(
+            input.get("type").and_then(serde_json::Value::as_str),
+            Some("object"),
+            "{name}: inputSchema root must be an object"
+        );
+        assert!(
+            input
+                .get("properties")
+                .is_none_or(serde_json::Value::is_object),
+            "{name}: inputSchema properties must be an object"
+        );
+        assert_clean_schema(
+            &serde_json::Value::Object(input.clone()),
+            name,
+            "inputSchema",
+        );
+        if let Some(output) = tool.get("outputSchema") {
+            let output = output
+                .as_object()
+                .unwrap_or_else(|| panic!("{name}: outputSchema must be an object"));
+            assert_eq!(
+                output.get("type").and_then(serde_json::Value::as_str),
+                Some("object"),
+                "{name}: outputSchema must declare type object: {output:?}"
+            );
+            assert_clean_schema(
+                &serde_json::Value::Object(output.clone()),
+                name,
+                "outputSchema",
+            );
+        }
+    }
+}
+
+fn assert_clean_schema(schema: &serde_json::Value, tool: &str, location: &str) {
+    match schema {
+        serde_json::Value::Object(object) => {
+            if let Some(types) = object.get("type").and_then(serde_json::Value::as_array) {
+                assert!(
+                    !types.iter().any(|kind| kind.as_str() == Some("null")),
+                    "{tool} {location}: nullable type array {types:?}"
+                );
+            }
+            if let Some(format) = object.get("format").and_then(serde_json::Value::as_str) {
+                assert!(
+                    !matches!(
+                        format,
+                        "uint"
+                            | "uint8"
+                            | "uint16"
+                            | "uint32"
+                            | "uint64"
+                            | "usize"
+                            | "int8"
+                            | "int16"
+                            | "int32"
+                            | "int64"
+                            | "isize"
+                            | "float"
+                            | "double"
+                    ),
+                    "{tool} {location}: non-standard format {format:?}"
+                );
+            }
+            for (key, child) in object {
+                assert_clean_schema(child, tool, &format!("{location}.{key}"));
+            }
+        }
+        serde_json::Value::Array(entries) => {
+            for (index, entry) in entries.iter().enumerate() {
+                assert_clean_schema(entry, tool, &format!("{location}[{index}]"));
+            }
+        }
+        _ => {}
+    }
+}

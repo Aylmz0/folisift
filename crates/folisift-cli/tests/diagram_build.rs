@@ -62,6 +62,75 @@ fn setup(root: &Path) {
     .expect("spec");
 }
 
+#[test]
+fn validates_a_standalone_spec_without_a_guide_bundle() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(root.path().join("data")).expect("data");
+    std::fs::create_dir_all(root.path().join("sources")).expect("sources");
+    let spec = root.path().join("data/pipeline.json");
+    std::fs::write(
+        &spec,
+        r#"{
+          "schema_version": 2,
+          "id": "pipeline",
+          "kind": "flow",
+          "title": "Pipeline",
+          "caption": "A source program becomes target code.",
+          "alt": "A source program is analysed and converted into target code.",
+          "source": "PD0, s. 4",
+          "direction": "right",
+          "layout": "tala",
+          "nodes": [{"id": "src", "label": "Source"}, {"id": "out", "label": "Target"}],
+          "edges": [{"from": "src", "to": "out", "label": "compile"}]
+        }"#,
+    )
+    .expect("spec");
+    let output = Command::new(env!("CARGO_BIN_EXE_folisift"))
+        .args([
+            "--root",
+            root.path().to_str().expect("root"),
+            "diagram",
+            "validate",
+            "--spec",
+            "data/pipeline.json",
+        ])
+        .output()
+        .expect("standalone validate");
+    assert!(
+        output.status.success(),
+        "standalone validate failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("validate JSON");
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["guide"], serde_json::Value::Null, "{value}");
+    assert_eq!(value["item"]["id"], "pipeline", "{value}");
+    assert_eq!(value["item"]["state"], "ok", "{value}");
+    assert!(
+        !root.path().join("guides").exists(),
+        "standalone validate must not need a guide bundle"
+    );
+
+    std::fs::write(&spec, r#"{"schema_version": 2, "id": "broken"}"#).expect("broken spec");
+    let failed = Command::new(env!("CARGO_BIN_EXE_folisift"))
+        .args([
+            "--root",
+            root.path().to_str().expect("root"),
+            "diagram",
+            "validate",
+            "--spec",
+            "data/pipeline.json",
+        ])
+        .output()
+        .expect("invalid standalone validate");
+    assert!(!failed.status.success(), "invalid spec must fail");
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("pipeline.json"),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn d2_does_not_run_plugins_from_path() {

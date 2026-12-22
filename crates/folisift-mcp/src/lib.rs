@@ -21,10 +21,10 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
     CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
-    Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
-    MetaObject, PaginatedRequestParams, Prompt, PromptMessage, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role,
-    ServerCapabilities, ServerConfig,
+    Implementation, JsonObject, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, MetaObject, PaginatedRequestParams, Prompt, PromptMessage,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate, Role, ServerCapabilities, ServerConfig,
 };
 use rmcp::{ErrorData, Json, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
@@ -679,6 +679,7 @@ impl FolisiftServer {
         if let Some(profile) = profile {
             apply_profile(&mut tool_router, &profile);
         }
+        normalize_tool_schemas(&mut tool_router);
         Ok(Self {
             workspace: Arc::new(workspace),
             tool_router,
@@ -6699,6 +6700,140 @@ fn apply_profile(router: &mut ToolRouter<FolisiftServer>, profile: &str) {
     }
 }
 
+/// Normalize the advertised tool schemas for strict MCP 2025-06-18 clients.
+///
+/// `rmcp`/`schemars` describe `Option<T>` with Draft 2020-12 nullable type
+/// arrays (`"type": ["string", "null"]`) and Rust numeric primitives with
+/// non-standard formats (`uint`, `uint32`, `double`). AGY/Gemini tool
+/// converters reject both, and an unconstrained `Json<Value>` output becomes a
+/// bare `$schema` object that violates the object `outputSchema` contract.
+/// Normalizing at the router boundary keeps every transport and profile on the
+/// same contract without touching the runtime Rust types.
+fn normalize_tool_schemas(router: &mut ToolRouter<FolisiftServer>) {
+    for route in router.map.values_mut() {
+        let input = normalize_input_schema(&route.attr.input_schema);
+        route.attr.input_schema = Arc::new(input);
+        if let Some(output) = route.attr.output_schema.clone() {
+            route.attr.output_schema = Some(Arc::new(normalize_output_schema(&output)));
+        }
+    }
+}
+
+fn normalize_input_schema(schema: &JsonObject) -> JsonObject {
+    let mut value = Value::Object(schema.clone());
+    normalize_schema_value(&mut value);
+    match value {
+        Value::Object(object) => object,
+        _ => unreachable!("a schema object stays an object"),
+    }
+}
+
+fn normalize_output_schema(schema: &JsonObject) -> JsonObject {
+    let mut object = normalize_input_schema(schema);
+    object.insert("type".to_string(), json!("object"));
+    object
+}
+
+fn normalize_schema_value(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            normalize_type_keyword(object);
+            normalize_format_keyword(object);
+            for key in ["properties", "patternProperties", "$defs", "definitions"] {
+                if let Some(Value::Object(entries)) = object.get_mut(key) {
+                    for entry in entries.values_mut() {
+                        normalize_schema_value(entry);
+                    }
+                }
+            }
+            for key in [
+                "items",
+                "additionalProperties",
+                "contains",
+                "propertyNames",
+                "not",
+                "if",
+                "then",
+                "else",
+                "unevaluatedProperties",
+                "unevaluatedItems",
+            ] {
+                if let Some(entry) = object.get_mut(key) {
+                    normalize_schema_value(entry);
+                }
+            }
+            for key in ["anyOf", "allOf", "oneOf", "prefixItems"] {
+                if let Some(Value::Array(entries)) = object.get_mut(key) {
+                    for entry in entries {
+                        normalize_schema_value(entry);
+                    }
+                }
+            }
+        }
+        Value::Array(entries) => {
+            for entry in entries {
+                normalize_schema_value(entry);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_type_keyword(object: &mut JsonObject) {
+    let Some(Value::Array(types)) = object.get("type").cloned() else {
+        return;
+    };
+    let mut kept = types
+        .into_iter()
+        .filter(|kind| kind.as_str() != Some("null"))
+        .collect::<Vec<_>>();
+    match kept.len() {
+        0 => {
+            object.remove("type");
+        }
+        1 => {
+            object.insert("type".to_string(), kept.pop().expect("one type"));
+        }
+        _ => {
+            object.insert("type".to_string(), Value::Array(kept));
+        }
+    }
+}
+
+fn normalize_format_keyword(object: &mut JsonObject) {
+    let Some(format) = object
+        .get("format")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+    else {
+        return;
+    };
+    match format.as_str() {
+        "uint" | "uint8" | "uint16" | "uint32" | "uint64" | "usize" => {
+            object.insert("type".to_string(), json!("integer"));
+            object.entry("minimum").or_insert_with(|| json!(0));
+            if let Some(maximum) = match format.as_str() {
+                "uint8" => Some(u8::MAX as u64),
+                "uint16" => Some(u16::MAX as u64),
+                "uint32" => Some(u32::MAX as u64),
+                _ => None,
+            } {
+                object.entry("maximum").or_insert_with(|| json!(maximum));
+            }
+            object.remove("format");
+        }
+        "int8" | "int16" | "int32" | "int64" | "isize" => {
+            object.insert("type".to_string(), json!("integer"));
+            object.remove("format");
+        }
+        "float" | "double" => {
+            object.insert("type".to_string(), json!("number"));
+            object.remove("format");
+        }
+        _ => {}
+    }
+}
+
 impl FolisiftServer {
     async fn brief_for(
         &self,
@@ -6868,8 +7003,9 @@ mod tests {
     use super::{
         AUTHORING_SPEC, DESIGN_SYSTEM, DIAGRAM_RULES, OutputOptions, SERVER_INSTRUCTIONS,
         citation_snippet, citation_summary, content_stats, effective_read_chars, is_loopback,
-        prepare_derived_artifacts, section_not_found, shape_response, shrink_to_budget,
-        source_scope_mode_hint, suggested_page_range, sync_returned_pages, verify_claim,
+        normalize_input_schema, normalize_output_schema, prepare_derived_artifacts,
+        section_not_found, shape_response, shrink_to_budget, source_scope_mode_hint,
+        suggested_page_range, sync_returned_pages, verify_claim,
     };
     use folisift_core::StyleProfile;
     use folisift_parse::{CanonicalSection, Heading, Inventory, SourceInventory, Totals};
@@ -7332,5 +7468,54 @@ mod tests {
         assert!(is_loopback("localhost:8000"));
         assert!(!is_loopback("0.0.0.0:8000"));
         assert!(!is_loopback("192.168.1.10:8000"));
+    }
+
+    #[test]
+    fn normalizes_nullable_type_arrays_and_numeric_formats() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "pages": {"type": ["string", "null"]},
+                "count": {"type": ["integer", "null"], "format": "uint", "minimum": 0},
+                "ratio": {"type": ["number", "null"], "format": "double"},
+                "width": {"type": ["integer", "null"], "format": "uint32"},
+                "items": {
+                    "type": ["array", "null"],
+                    "items": {"type": ["integer", "null"], "format": "uint8"}
+                }
+            }
+        });
+        let normalized = normalize_input_schema(schema.as_object().expect("schema"));
+        let value = serde_json::Value::Object(normalized);
+        assert_eq!(
+            value["properties"]["pages"],
+            serde_json::json!({"type": "string"})
+        );
+        assert_eq!(
+            value["properties"]["count"],
+            serde_json::json!({"type": "integer", "minimum": 0})
+        );
+        assert_eq!(
+            value["properties"]["ratio"],
+            serde_json::json!({"type": "number"})
+        );
+        assert_eq!(
+            value["properties"]["width"],
+            serde_json::json!({"type": "integer", "minimum": 0, "maximum": u32::MAX})
+        );
+        assert_eq!(value["properties"]["items"]["type"], "array");
+        assert_eq!(
+            value["properties"]["items"]["items"],
+            serde_json::json!({"type": "integer", "minimum": 0, "maximum": u8::MAX})
+        );
+        assert_eq!(value["type"], "object");
+    }
+
+    #[test]
+    fn output_schemas_always_declare_an_object() {
+        let bare = serde_json::json!({"$schema": "https://json-schema.org/draft/2020-12/schema"});
+        let normalized = normalize_output_schema(bare.as_object().expect("schema"));
+        let value = serde_json::Value::Object(normalized);
+        assert_eq!(value["type"], "object", "{value}");
     }
 }

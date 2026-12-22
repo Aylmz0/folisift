@@ -52,15 +52,24 @@ impl Workspace {
             PathBuf::from(format!("{value}.pdf")),
         ];
         candidates.dedup();
+        let mut escape = None;
         for candidate in candidates {
-            if let Ok(path) = self.resolve_read(&candidate)
-                && path
-                    .extension()
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
-            {
-                return Ok(path);
+            match self.resolve_read(&candidate) {
+                Ok(path)
+                    if path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf")) =>
+                {
+                    return Ok(path);
+                }
+                Ok(_) => {}
+                Err(error @ Error::PathEscape { .. }) => escape = Some(error),
+                Err(_) => {}
             }
+        }
+        if let Some(error) = escape {
+            return Err(error);
         }
         Err(Error::SourceNotFound {
             value: value.to_string(),
@@ -71,12 +80,12 @@ impl Workspace {
     /// `data/` are writable; `sources/` is deliberately read-only.
     pub fn resolve_write(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
         let path = self.resolve_lexically(path.as_ref())?;
-        let path = canonicalize_allow_missing(&path)?;
+        let path = self.canonicalize_allow_missing(&path)?;
         self.ensure_inside(&path)?;
 
         let relative = path
             .strip_prefix(&self.root)
-            .map_err(|_| Error::PathEscape { path: path.clone() })?;
+            .map_err(|_| self.escape(&path))?;
         let first = relative.components().next();
         let allowed = matches!(
             first,
@@ -98,18 +107,16 @@ impl Workspace {
 
     fn resolve_lexically(&self, path: &Path) -> Result<PathBuf> {
         if path.as_os_str().is_empty() {
-            return Err(Error::PathEscape {
-                path: path.to_path_buf(),
-            });
+            return Err(self.escape(path));
         }
         let joined = if path.is_absolute() {
             path.to_path_buf()
         } else {
             self.root.join(path)
         };
-        let normalized = normalize_lexically(&joined)?;
+        let normalized = self.normalize_lexically(&joined)?;
         if !is_inside(&self.root, &normalized) {
-            return Err(Error::PathEscape { path: normalized });
+            return Err(self.escape(&normalized));
         }
         Ok(normalized)
     }
@@ -118,9 +125,61 @@ impl Workspace {
         if is_inside(&self.root, path) {
             Ok(())
         } else {
-            Err(Error::PathEscape {
-                path: path.to_path_buf(),
-            })
+            Err(self.escape(path))
+        }
+    }
+
+    fn escape(&self, path: impl Into<PathBuf>) -> Error {
+        Error::PathEscape {
+            root: self.root.clone(),
+            path: path.into(),
+        }
+    }
+
+    /// Collapse `.` and `..` without touching the filesystem. Going above the
+    /// filesystem root is rejected.
+    fn normalize_lexically(&self, path: &Path) -> Result<PathBuf> {
+        let mut output = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => output.push(prefix.as_os_str()),
+                Component::RootDir => output.push(Component::RootDir.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !output.pop() {
+                        return Err(self.escape(path));
+                    }
+                }
+                Component::Normal(part) => output.push(part),
+            }
+        }
+        Ok(output)
+    }
+
+    /// Canonicalize the deepest existing ancestor, then append the missing tail.
+    fn canonicalize_allow_missing(&self, path: &Path) -> Result<PathBuf> {
+        let mut missing: Vec<std::ffi::OsString> = Vec::new();
+        let mut current = path.to_path_buf();
+
+        loop {
+            match current.canonicalize() {
+                Ok(mut base) => {
+                    for part in missing.iter().rev() {
+                        base.push(part);
+                    }
+                    return Ok(base);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(name) = current.file_name().map(ToOwned::to_owned) else {
+                        return Err(self.escape(path));
+                    };
+                    missing.push(name);
+                    if !current.pop() {
+                        return Err(self.escape(path));
+                    }
+                }
+                Err(error) => return Err(io(&current, error)),
+            }
         }
     }
 }
@@ -146,57 +205,4 @@ pub fn validate_slug(slug: &str) -> Result<()> {
 
 fn is_inside(root: &Path, path: &Path) -> bool {
     path == root || path.starts_with(root)
-}
-
-/// Collapse `.` and `..` without touching the filesystem. Going above the
-/// filesystem root is rejected.
-fn normalize_lexically(path: &Path) -> Result<PathBuf> {
-    let mut output = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => output.push(prefix.as_os_str()),
-            Component::RootDir => output.push(Component::RootDir.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !output.pop() {
-                    return Err(Error::PathEscape {
-                        path: path.to_path_buf(),
-                    });
-                }
-            }
-            Component::Normal(part) => output.push(part),
-        }
-    }
-    Ok(output)
-}
-
-/// Canonicalize the deepest existing ancestor, then append the missing tail.
-fn canonicalize_allow_missing(path: &Path) -> Result<PathBuf> {
-    let mut missing: Vec<std::ffi::OsString> = Vec::new();
-    let mut current = path.to_path_buf();
-
-    loop {
-        match current.canonicalize() {
-            Ok(mut base) => {
-                for part in missing.iter().rev() {
-                    base.push(part);
-                }
-                return Ok(base);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = current.file_name().map(ToOwned::to_owned) else {
-                    return Err(Error::PathEscape {
-                        path: path.to_path_buf(),
-                    });
-                };
-                missing.push(name);
-                if !current.pop() {
-                    return Err(Error::PathEscape {
-                        path: path.to_path_buf(),
-                    });
-                }
-            }
-            Err(error) => return Err(io(&current, error)),
-        }
-    }
 }
