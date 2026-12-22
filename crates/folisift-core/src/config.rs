@@ -35,6 +35,7 @@ pub const STRUCTURES: &[&str] = &[
     "knowledge-organiser",
     "workbook",
     "concept-summary",
+    "report",
 ];
 pub const LANGUAGES: &[&str] = &["tr", "en"];
 pub const VOICES: &[&str] = &[
@@ -69,6 +70,10 @@ pub struct StyleProfile {
     /// Font pairing library id; empty means the layout/pack default.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub fonts: String,
+    /// Workspace-relative directories of local OFL font files. Empty keeps the
+    /// embedded faces as the only font source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_dirs: Vec<String>,
     #[serde(default = "default_structure")]
     pub structure: String,
     #[serde(default = "default_language")]
@@ -91,6 +96,7 @@ impl Default for StyleProfile {
             aesthetic: default_aesthetic(),
             palette: String::new(),
             fonts: String::new(),
+            font_dirs: Vec::new(),
             structure: default_structure(),
             language: default_language(),
             source_language: default_source_language(),
@@ -127,6 +133,24 @@ impl StyleProfile {
                 ));
             }
         }
+        if self.font_dirs.len() > 8 {
+            return Err("style.font_dirs accepts at most 8 directories".to_string());
+        }
+        for dir in &self.font_dirs {
+            let path = Path::new(dir);
+            if dir.trim().is_empty()
+                || dir.len() > 256
+                || dir.contains("://")
+                || path.is_absolute()
+                || path
+                    .components()
+                    .any(|component| !matches!(component, std::path::Component::Normal(_)))
+            {
+                return Err(format!(
+                    "style.font_dirs entry {dir:?} must be a relative directory inside the workspace"
+                ));
+            }
+        }
         let structure = self.structure.as_str();
         let domain = self.domain.as_str();
         if structure == "soap" && !matches!(domain, "medicine" | "general") {
@@ -153,6 +177,18 @@ pub struct GuideConfig {
     pub title: String,
     #[serde(default = "default_language")]
     pub language: String,
+    /// Explicit document date (`YYYY-MM-DD`). Omitted uses a fixed fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// PDF metadata author. Omitted uses the engine default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// PDF metadata keywords.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    /// Enforce PDF/UA-1 conformance when exporting the PDF.
+    #[serde(default)]
+    pub pdf_ua: bool,
     pub content: String,
     #[serde(default)]
     pub stylesheet: Option<String>,
@@ -253,6 +289,8 @@ pub struct Guide {
     pub content: PathBuf,
     pub output: PathBuf,
     pub sources: Vec<PathBuf>,
+    /// Allow-listed local font directories resolved inside the workspace.
+    pub font_dirs: Vec<PathBuf>,
     pub inventory: Option<PathBuf>,
     pub coverage: Option<PathBuf>,
 }
@@ -387,6 +425,9 @@ impl Guide {
         style
             .validate()
             .map_err(|message| config_error(&config_path, message))?;
+        if let Some(date) = &config.date {
+            crate::date::parse(date).map_err(|message| config_error(&config_path, message))?;
+        }
         if config.schema_version >= 3 && config.style.is_some() && config.theme != style.aesthetic {
             return Err(config_error(
                 &config_path,
@@ -494,6 +535,31 @@ impl Guide {
             sources.push(path);
         }
 
+        let mut font_dirs = Vec::with_capacity(style.font_dirs.len());
+        for raw in &style.font_dirs {
+            let path = workspace.resolve_read(raw).map_err(|error| {
+                config_error(
+                    &config_path,
+                    format!("style.font_dirs entry {raw:?} is not readable: {error}"),
+                )
+            })?;
+            if !path.is_dir() {
+                return Err(config_error(
+                    &config_path,
+                    format!("style.font_dirs entry {raw:?} is not a directory"),
+                ));
+            }
+            if path.starts_with(workspace.root().join("sources")) {
+                return Err(config_error(
+                    &config_path,
+                    format!("style.font_dirs entry {raw:?} must not point into read-only sources/"),
+                ));
+            }
+            if !font_dirs.contains(&path) {
+                font_dirs.push(path);
+            }
+        }
+
         let inventory = resolve_optional(
             workspace,
             &dir,
@@ -533,6 +599,7 @@ impl Guide {
             content,
             output,
             sources,
+            font_dirs,
             inventory,
             coverage,
         })

@@ -87,9 +87,13 @@ these is a genre on its own.
 
 Palette and font pairing are separate layers. A style pack declares which
 palettes and pairings it accepts; the guide selects them explicitly. The
-19-palette and 2-pairing libraries are in `styles/palettes/` and
+19-palette and 6-pairing libraries are in `styles/palettes/` and
 `styles/fonts/`, and every palette is contrast-tested at load time.
-`styles palettes` reports each family and its intended use.
+`styles palettes` reports each family and its intended use. `style.font_dirs`
+lists workspace-relative directories of local OFL `.ttf`/`.otf` files for
+pairings with `status: "local"`; the embedded 11 faces remain the default and
+nothing is fetched at render time. See
+[`design-system.md`](design-system.md#font-pairings).
 
 If the reader task is known, select an intent instead of guessing a style:
 
@@ -175,6 +179,13 @@ A schema-3 guide config carries the independent axes:
 A style changes presentation and labels; a genre changes the layout logic and
 content grammar. Neither changes facts or coverage. Guides never contain raw
 Typst or CSS.
+
+Optional publication metadata is read from the same config (or `guide.md`
+frontmatter, which wins): `date` (`YYYY-MM-DD`), `author`, `keywords` and
+`pdf_ua`. When `date` is omitted the engine uses a fixed fallback
+(`2026-10-26`) instead of the wall clock, so rebuilding the same inputs gives
+the same PDF. `pdf_ua: true` asks Typst to validate PDF/UA-1 at export; the
+default keeps a tagged PDF without the stricter conformance check.
 
 For a non-A–G structure, claim source sections with a content comment before
 the heading:
@@ -367,10 +378,11 @@ The template owns pagination and typography; content uses semantic blocks.
 | `::: front kicker=... title=... lead=...` | front-matter page before the TOC |
 | `::: toc title=... note=...` | custom part-aware table of contents |
 | `::: chapter ...` | chapter opener with part/source/kicker/title/lead |
-| `::: definition label=...` | cream definition box |
-| `::: critical label=...` | sage critical-distinction box |
-| `::: example label=...` | rule-top/bottom example box |
-| `::: note label=...` | gold note box (use for **Açıklayıcı not**) |
+| `::: definition label=... columns="2"` | cream definition box; `columns` splits it into 2–3 columns |
+| `::: critical label=... columns="2"` | sage critical-distinction box |
+| `::: example label=... columns="2"` | rule-top/bottom example box |
+| `::: note label=... columns="2"` | gold note box (use for **Açıklayıcı not**) |
+| `::: figure-grid columns="2" gutter="6mm"` | native Typst grid for `::: figure` children |
 | `::: recall label=...` | retrieval question; pair it with a later `::: answer` |
 | `::: explain label=...` | optional self-explanation prompt (“why/how/what-if”) |
 | `::: review-plan label=...` | short spaced-review schedule; keep it consistent with `review_intervals` |
@@ -400,6 +412,24 @@ or figure is never split by the break. Use `min_rows_before_break` only with
 `0`; non-zero values are rejected rather than ignored.
 The first `::: definition` in the front matter may carry
 `toc="A · ÇERÇEVE"` so the box gets a TOC entry.
+
+Math uses Typst math inside ordinary Markdown delimiters: `$E = m c^2$` is
+inline and `$$ sum_(i=1)^n i $$` is a display block. A `#` inside math is
+rejected because it would escape math mode into raw Typst. Math needs a font
+with a MATH table; the 11 embedded text faces have none, so add a math font
+(for example New Computer Modern Math or DejaVu Math) through
+`style.font_dirs`. Footnotes use
+`[^id]` at the claim and `[^id]: text` anywhere in the same section; the
+definition is rendered at the reference, so it may contain emphasis, code and
+links. `figure-grid` wraps its body in `#grid(...)`; put `::: figure` blocks
+inside it, one per cell. A callout's `columns="2"` (or `"3"`) uses Typst's
+native `#columns` for side-by-side prose.
+
+`report` is the general publication structure (Summary, Introduction,
+Background, Method, Findings, Discussion, Recommendations, optional
+References/Appendix). It uses neither A–G course coverage nor revision
+`source_scope`: the audit of the rendered PDF is the quality gate. Use a style
+that supports it, for example `clean` or `journal`.
 
 `::: table` attributes: `widths` is a comma-separated percentage list;
 `kind="facts"` renders a label/value grid instead of a data table; `caption`

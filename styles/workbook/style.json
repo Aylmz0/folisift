@@ -57,7 +57,11 @@
   ],
   "supported_fonts": [
     "editorial",
-    "technical"
+    "technical",
+    "studio-editorial",
+    "studio-turkish",
+    "studio-technical",
+    "studio-atlas"
   ],
   "tokens": "tokens.json",
   "strings": [

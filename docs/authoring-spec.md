@@ -269,7 +269,10 @@ lines. Adjust for source density, not for how tired the writer is.
   statistics, classifications, conditions and exceptions.
 - For each formula: variables, units, applicability, assumptions.
 - Use a fenced code block for BNF/EBNF/regex; do not fake math with plain
-  text if notation matters. Raw HTML and math delimiters are rejected.
+  text if notation matters. Raw HTML is rejected. Math is written as Typst
+  math inside `$...$` (inline) or `$$...$$` (display); `#` inside math is
+  rejected because it would escape into raw Typst. `[^id]` footnotes render at
+  the reference.
 - Add a “Kaynak içi tutarsızlıklar” subsection only when needed: ranking or
   percentage conflicts, terminology conflicts, typos, etc.
 

@@ -111,6 +111,13 @@ mod tests {
     }
 
     #[test]
+    fn report_skips_course_and_revision_coverage() {
+        assert!(!uses_course_coverage("report"));
+        assert!(!uses_revision_coverage("report"));
+        assert!(genre_issues("report", "# Anything\n").is_empty());
+    }
+
+    #[test]
     fn page_range_matches_exact_and_ranges() {
         assert!(page_range_issues(Some("5"), 5).is_empty());
         assert!(page_range_issues(Some("4-6"), 4).is_empty());

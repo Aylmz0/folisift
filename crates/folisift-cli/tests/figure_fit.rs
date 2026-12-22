@@ -14,6 +14,11 @@ fn options<'a>(style: &'a StyleProfile, root: &'a Path) -> RenderOptions<'a> {
         style: Some(style),
         styles_root: None,
         cache_dir: None,
+        font_dirs: &[],
+        date: None,
+        author: None,
+        keywords: &[],
+        pdf_ua: false,
     }
 }
 

@@ -1475,6 +1475,7 @@ impl FolisiftServer {
                         .cloned()
                         .unwrap_or_else(|| "general".to_string()),
                     citation: "page-ref".to_string(),
+                    font_dirs: Vec::new(),
                 };
                 folisift_core::structures::validate(&profile.structure, &language, &content)
                     .map_err(|error| error.to_string())?;
@@ -1512,6 +1513,11 @@ impl FolisiftServer {
                         style: Some(&profile),
                         styles_root: Some(self.workspace.root()),
                         cache_dir: Some(&self.workspace.root().join("data/cache/build")),
+                        font_dirs: &[],
+                        date: None,
+                        author: None,
+                        keywords: &[],
+                        pdf_ua: false,
                     },
                 )
                 .map_err(|error| error.to_string())?;
@@ -6636,6 +6642,7 @@ fn build_style(request: StyleRequest) -> Result<folisift_core::StyleProfile, Str
         voice: request.voice.unwrap_or_else(|| "academic".to_string()),
         study_mode: request.study_mode.unwrap_or_else(|| "exam".to_string()),
         citation: request.citation.unwrap_or_else(|| "page-ref".to_string()),
+        font_dirs: Vec::new(),
     };
     style.validate()?;
     Ok(style)

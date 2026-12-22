@@ -8,7 +8,8 @@
   "supported_structures": [
     "imrad",
     "a-g",
-    "literature-matrix"
+    "literature-matrix",
+    "report"
   ],
   "supported_languages": [
     "tr",
@@ -54,6 +55,10 @@
     "warm-paper"
   ],
   "supported_fonts": [
-    "editorial"
+    "editorial",
+    "studio-editorial",
+    "studio-turkish",
+    "studio-technical",
+    "studio-atlas"
   ]
 }

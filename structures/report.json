@@ -1,0 +1,15 @@
+{
+  "id": "report",
+  "title": "General report / whitepaper",
+  "sections": [
+    { "id": "summary", "tr": "Özet", "en": "Summary", "hint": "Kapsam, ana bulgu ve öneri; bir sayfayı geçmesin." },
+    { "id": "introduction", "tr": "Giriş", "en": "Introduction", "hint": "Problem, bağlam ve raporun sorusu." },
+    { "id": "background", "tr": "Arka plan", "en": "Background", "hint": "Önceki çalışma, tanımlar ve sınırlar." },
+    { "id": "method", "tr": "Yöntem", "en": "Method", "hint": "Veri, araç, ölçüm ve yeniden üretim adımları." },
+    { "id": "findings", "tr": "Bulgular", "en": "Findings", "hint": "Kanıt, tablo, denklem ve şekiller; yorum ayrı kalsın." },
+    { "id": "discussion", "tr": "Tartışma", "en": "Discussion", "hint": "Yorum, sınırlılık ve sonuç." },
+    { "id": "recommendations", "tr": "Öneriler", "en": "Recommendations", "hint": "Karar verilebilir, önceliklendirilmiş öneriler." },
+    { "id": "references", "tr": "Kaynaklar", "en": "References", "hint": "Atıf verilen kaynaklar.", "required": false },
+    { "id": "appendix", "tr": "Ek", "en": "Appendix", "hint": "Tam tablolar, uzun kanıt ve yeniden üretim komutları.", "required": false }
+  ]
+}

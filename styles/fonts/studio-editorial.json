@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "id": "studio-editorial",
+  "name": "Studio Editorial",
+  "status": "local",
+  "body": "Inter",
+  "heading": "Instrument Serif",
+  "mono": "JetBrains Mono",
+  "use": "Editorial and cultural reports; supply the Studio OFL files through style.font_dirs."
+}

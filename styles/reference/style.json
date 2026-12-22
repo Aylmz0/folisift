@@ -7,7 +7,8 @@
   "aesthetic": "reference",
   "supported_structures": [
     "formula-sheet",
-    "a-g"
+    "a-g",
+    "report"
   ],
   "supported_languages": [
     "tr",
@@ -56,7 +57,11 @@
   ],
   "supported_fonts": [
     "editorial",
-    "technical"
+    "technical",
+    "studio-editorial",
+    "studio-turkish",
+    "studio-technical",
+    "studio-atlas"
   ],
   "tokens": "tokens.json",
   "strings": [

@@ -138,6 +138,22 @@ const FONT_PAIRINGS: &[(&str, &str)] = &[
         "technical",
         include_str!("../../../styles/fonts/technical.json"),
     ),
+    (
+        "studio-editorial",
+        include_str!("../../../styles/fonts/studio-editorial.json"),
+    ),
+    (
+        "studio-turkish",
+        include_str!("../../../styles/fonts/studio-turkish.json"),
+    ),
+    (
+        "studio-technical",
+        include_str!("../../../styles/fonts/studio-technical.json"),
+    ),
+    (
+        "studio-atlas",
+        include_str!("../../../styles/fonts/studio-atlas.json"),
+    ),
 ];
 
 const EMBEDDED_FAMILIES: &[&str] = &["Noto Serif", "Inter", "Noto Sans Mono"];
@@ -814,19 +830,42 @@ fn parse_fonts(id: &str, text: &str) -> Result<FontPairing> {
             message: format!("font pairing id {:?} does not match {id:?}", fonts.id),
         });
     }
-    if fonts.schema_version != 1 || fonts.status != "embedded" {
+    if fonts.schema_version != 1 {
         return Err(Error::Style {
             id: id.to_string(),
-            message: "only schema 1 embedded pairings are allowed".to_string(),
+            message: "only schema 1 font pairings are allowed".to_string(),
         });
     }
-    for family in [&fonts.body, &fonts.heading, &fonts.mono] {
-        if !EMBEDDED_FAMILIES.contains(&family.as_str()) {
+    match fonts.status.as_str() {
+        "embedded" => {
+            for family in [&fonts.body, &fonts.heading, &fonts.mono] {
+                if !EMBEDDED_FAMILIES.contains(&family.as_str()) {
+                    return Err(Error::Style {
+                        id: id.to_string(),
+                        message: format!(
+                            "font family {family:?} is not embedded; embedded: {EMBEDDED_FAMILIES:?}"
+                        ),
+                    });
+                }
+            }
+        }
+        "local" => {
+            for family in [&fonts.body, &fonts.heading, &fonts.mono] {
+                let valid = !family.trim().is_empty()
+                    && family.len() <= 64
+                    && !family.contains(['"', '\\', '\n', '\r']);
+                if !valid {
+                    return Err(Error::Style {
+                        id: id.to_string(),
+                        message: format!("font family {family:?} is not a usable family name"),
+                    });
+                }
+            }
+        }
+        other => {
             return Err(Error::Style {
                 id: id.to_string(),
-                message: format!(
-                    "font family {family:?} is not embedded; embedded: {EMBEDDED_FAMILIES:?}"
-                ),
+                message: format!("font pairing status {other:?} must be \"embedded\" or \"local\""),
             });
         }
     }
@@ -1089,17 +1128,30 @@ fn embedded(id: &str, file: &str) -> Option<&'static str> {
 pub fn apply_tokens(template: &str, tokens: &Value, layout: &str) -> Result<String> {
     let mut out = apply_palette(template, tokens, layout)?;
     let typography = tokens.get("typography");
-    for (key, original) in [
+    // Two passes through private-use sentinels, so a target family that is also
+    // another role's source name (Inter is both) cannot be replaced twice.
+    let mut font_slots = Vec::new();
+    for (index, (key, original)) in [
         ("body", "\"Noto Serif\""),
         ("heading", "\"Inter\""),
         ("mono", "\"Noto Sans Mono\""),
-    ] {
-        if let Some(family) = typography
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sentinel = char::from_u32(0xE010 + index as u32)
+            .expect("private use sentinel")
+            .to_string();
+        out = out.replace(original, &sentinel);
+        let family = typography
             .and_then(|value| value.get(key))
             .and_then(Value::as_str)
-        {
-            out = out.replace(original, &format!("\"{}\"", family.replace('"', "")));
-        }
+            .map(|family| family.replace('"', ""))
+            .unwrap_or_else(|| original.trim_matches('"').to_string());
+        font_slots.push((sentinel, family));
+    }
+    for (sentinel, family) in font_slots {
+        out = out.replace(&sentinel, &format!("\"{family}\""));
     }
     if matches!(
         layout,
@@ -1550,11 +1602,17 @@ mod tests {
         let palettes = list_palettes(Path::new("")).expect("palettes");
         assert_eq!(palettes.len(), 19);
         let fonts = list_fonts(Path::new("")).expect("fonts");
-        assert_eq!(fonts.len(), 2);
+        assert_eq!(fonts.len(), 6);
         for palette in palettes {
             let loaded = load_palette(Path::new(""), &palette.id).expect("contrast");
             assert_eq!(loaded.id, palette.id);
         }
+        let studio = fonts
+            .iter()
+            .find(|pairing| pairing.id == "studio-technical")
+            .expect("studio pairing");
+        assert_eq!(studio.status, "local");
+        assert_eq!(studio.heading, "Space Grotesk");
     }
 
     #[test]
@@ -1713,6 +1771,23 @@ mod tests {
         ] {
             assert!(applied.contains(expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn font_roles_do_not_overwrite_each_other() {
+        let tokens = serde_json::json!({
+            "palette": {},
+            "typography": {
+                "body": "Inter",
+                "heading": "Space Grotesk",
+                "mono": "JetBrains Mono"
+            }
+        });
+        let template = "body: \"Noto Serif\"; heading: \"Inter\"; mono: \"Noto Sans Mono\"";
+        let applied = apply_tokens(template, &tokens, "reader").expect("font roles");
+        assert!(applied.contains("body: \"Inter\""), "{applied}");
+        assert!(applied.contains("heading: \"Space Grotesk\""), "{applied}");
+        assert!(applied.contains("mono: \"JetBrains Mono\""), "{applied}");
     }
 
     #[test]

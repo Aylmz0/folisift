@@ -249,6 +249,41 @@ fn rejects_a_symlink_that_escapes_the_workspace() {
     assert!(matches!(error, Error::PathEscape { .. }));
 }
 
+#[cfg(unix)]
+#[test]
+fn rejects_a_font_directory_symlink_that_escapes_the_workspace() {
+    let root = fixture();
+    let outside = tempfile::tempdir().expect("outside");
+    std::os::unix::fs::symlink(outside.path(), root.path().join("linked-fonts")).expect("symlink");
+    fs::write(
+        root.path().join("guides/demo/config.json"),
+        r#"{
+          "schema_version": 3,
+          "slug": "demo",
+          "title": "Demo Guide",
+          "language": "en",
+          "theme": "clean",
+          "content": "guide.md",
+          "output": "../../output/demo.pdf",
+          "sources": ["../../sources/PD0.pdf"],
+          "style": {
+            "aesthetic": "clean",
+            "structure": "report",
+            "language": "en",
+            "source_language": "en",
+            "font_dirs": ["linked-fonts"]
+          },
+          "style_rationale": "Font sandbox fixture."
+        }"#,
+    )
+    .expect("config");
+    let error = Guide::load(&workspace(root.path()), "demo").expect_err("must reject");
+    assert!(
+        error.to_string().contains("escapes the workspace"),
+        "{error}"
+    );
+}
+
 #[test]
 fn scaffolds_a_schema_two_guide() {
     let root = fixture();
@@ -417,6 +452,86 @@ fn loads_a_schema_three_style_profile() {
     assert_eq!(guide.style().palette, "cobalt");
     assert_eq!(guide.style().fonts, "technical");
     assert_eq!(guide.style().structure, "imrad");
+}
+
+#[test]
+fn resolves_a_pinned_date_and_allow_listed_font_directories() {
+    let root = fixture();
+    fs::create_dir_all(root.path().join("styles/fonts/studio")).expect("font dir");
+    fs::write(
+        root.path().join("guides/demo/config.json"),
+        r#"{
+          "schema_version": 3,
+          "slug": "demo",
+          "title": "Demo Guide",
+          "language": "en",
+          "theme": "clean",
+          "date": "2024-02-29",
+          "author": "Folisift Studio",
+          "keywords": ["report", "typst"],
+          "pdf_ua": true,
+          "content": "guide.md",
+          "output": "../../output/demo.pdf",
+          "sources": ["../../sources/PD0.pdf"],
+          "style": {
+            "aesthetic": "clean",
+            "structure": "report",
+            "language": "en",
+            "source_language": "en",
+            "font_dirs": ["styles/fonts/studio"]
+          },
+          "style_rationale": "Report layout with a local OFL pairing."
+        }"#,
+    )
+    .expect("config");
+    let guide = Guide::load(&workspace(root.path()), "demo").expect("guide");
+    assert_eq!(guide.config.date.as_deref(), Some("2024-02-29"));
+    assert!(guide.config.pdf_ua);
+    assert_eq!(guide.font_dirs.len(), 1);
+    assert!(guide.font_dirs[0].ends_with("styles/fonts/studio"));
+}
+
+#[test]
+fn rejects_invalid_dates_and_unsafe_font_directories() {
+    let root = fixture();
+    for (date, font_dir) in [
+        ("2026-02-30", "styles/fonts/studio"),
+        ("2026-01-01", "https://example.com/fonts"),
+        ("2026-01-01", "../outside"),
+        ("2026-01-01", "/absolute/fonts"),
+    ] {
+        fs::write(
+            root.path().join("guides/demo/config.json"),
+            format!(
+                r#"{{
+                  "schema_version": 3,
+                  "slug": "demo",
+                  "title": "Demo Guide",
+                  "language": "en",
+                  "theme": "clean",
+                  "date": "{date}",
+                  "content": "guide.md",
+                  "output": "../../output/demo.pdf",
+                  "sources": ["../../sources/PD0.pdf"],
+                  "style": {{
+                    "aesthetic": "clean",
+                    "structure": "report",
+                    "language": "en",
+                    "source_language": "en",
+                    "font_dirs": ["{font_dir}"]
+                  }},
+                  "style_rationale": "Rejection fixture."
+                }}"#
+            ),
+        )
+        .expect("config");
+        let error = Guide::load(&workspace(root.path()), "demo")
+            .expect_err(&format!("{date} / {font_dir} must be rejected"));
+        assert!(
+            error.to_string().contains("date") || error.to_string().contains("font_dirs"),
+            "{error}"
+        );
+    }
 }
 
 #[test]
