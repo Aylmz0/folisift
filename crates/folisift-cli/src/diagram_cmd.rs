@@ -53,6 +53,38 @@ pub fn validate(
     }))
 }
 
+/// Validate a standalone spec file without a guide bundle or D2.
+///
+/// The file resolves through the workspace sandbox like every other input, so
+/// `--root` still bounds what can be read.
+pub fn validate_spec_file(workspace: &Workspace, spec_path: &Path) -> CliResult<Value> {
+    let path = workspace.resolve_read(spec_path)?;
+    let text = std::fs::read_to_string(&path)?;
+    let spec =
+        diagram::spec_from_json(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+    diagram::validate_spec(&spec)?;
+    Ok(json!({
+        "ok": true,
+        "action": "validate",
+        "guide": Value::Null,
+        "schema_version": diagram::DIAGRAM_RESULT_SCHEMA_VERSION,
+        "item": diagram::result_item(
+            &spec.id,
+            DiagramState::Ok,
+            false,
+            None,
+            Vec::new(),
+            Vec::new(),
+            json!({
+                "kind": spec.kind,
+                "spec": path.display().to_string(),
+                "spec_sha256": diagram::spec_hash(&spec)?,
+                "layout": spec.layout,
+            }),
+        ),
+    }))
+}
+
 pub fn build(
     workspace: &Workspace,
     guide_slug: &str,

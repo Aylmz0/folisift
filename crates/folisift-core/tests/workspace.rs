@@ -81,6 +81,27 @@ fn rejects_absolute_paths_outside_the_workspace() {
 }
 
 #[test]
+fn path_escape_errors_name_the_root_the_path_and_the_next_step() {
+    let root = fixture();
+    let workspace = workspace(root.path());
+    let outside = tempfile::tempdir().expect("outside");
+    let path = outside.path().join("outside.pdf");
+
+    let error = workspace.resolve_write(&path).expect_err("must reject");
+    let message = error.to_string();
+    let canonical_root = root.path().canonicalize().expect("root");
+    assert!(
+        message.contains(&canonical_root.display().to_string()),
+        "missing accepted root: {message}"
+    );
+    assert!(message.contains("outside.pdf"), "missing path: {message}");
+    assert!(
+        message.contains("--root") && message.contains("sources/"),
+        "missing next step: {message}"
+    );
+}
+
+#[test]
 fn sources_are_read_only() {
     let root = fixture();
     let workspace = workspace(root.path());
@@ -112,6 +133,33 @@ fn resolves_all_accepted_source_forms() {
         .resolve_source("missing")
         .expect_err("missing source");
     assert!(error.to_string().contains("sources/<name>.pdf"));
+}
+
+#[test]
+fn source_resolution_reports_a_root_escape_instead_of_not_found() {
+    let root = fixture();
+    let workspace = workspace(root.path());
+    let outside = tempfile::tempdir().expect("outside");
+    let path = outside.path().join("outside.pdf");
+    fs::write(&path, b"%PDF-1.7\n").expect("outside pdf");
+
+    let error = workspace
+        .resolve_source(path.to_str().expect("path"))
+        .expect_err("must reject");
+    assert!(matches!(error, Error::PathEscape { .. }), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains(
+            &root
+                .path()
+                .canonicalize()
+                .expect("root")
+                .display()
+                .to_string()
+        ),
+        "missing accepted root: {message}"
+    );
+    assert!(message.contains("--root"), "missing next step: {message}");
 }
 
 #[test]

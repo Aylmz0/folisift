@@ -480,8 +480,12 @@ enum GraphCommand {
 enum DiagramCommand {
     /// Validate one or all diagram specs without running D2.
     Validate {
-        #[arg(long)]
-        guide: String,
+        /// Guide slug; omit when --spec is given.
+        #[arg(long, conflicts_with = "spec")]
+        guide: Option<String>,
+        /// Standalone spec JSON file, relative to the workspace root.
+        #[arg(long, conflicts_with_all = ["id", "all"])]
+        spec: Option<PathBuf>,
         #[arg(long)]
         id: Option<String>,
         #[arg(long)]
@@ -2875,8 +2879,22 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Command::Diagram { command } => match command {
-            DiagramCommand::Validate { guide, id, all } => {
-                let value = diagram_cmd::validate(&workspace, &guide, id.as_deref(), all)?;
+            DiagramCommand::Validate {
+                guide,
+                spec,
+                id,
+                all,
+            } => {
+                let value = match (guide, spec) {
+                    (Some(guide), None) => {
+                        diagram_cmd::validate(&workspace, &guide, id.as_deref(), all)?
+                    }
+                    (None, Some(spec)) => diagram_cmd::validate_spec_file(&workspace, &spec)?,
+                    (None, None) => {
+                        return Err("pass --guide <slug> or --spec <file>".into());
+                    }
+                    (Some(_), Some(_)) => unreachable!("clap rejects --guide with --spec"),
+                };
                 println!("{}", serde_json::to_string_pretty(&value)?);
             }
             DiagramCommand::Build {
