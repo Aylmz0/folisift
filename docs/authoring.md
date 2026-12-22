@@ -55,8 +55,13 @@ cargo run -p folisift-cli -- insights --source sources/PD0.pdf
 The MCP equivalent is `source_insights`. It is read-only diagnostics: it does
 not run OCR, write files, or change coverage. The MCP flow reads source text in
 bounded chunks with `read_source` and can search it with `search_source`; the
-host LLM writes the prose. For smaller reads use `section_brief` (level:
-chapter/section/heading) and `read-section --mode full|summary|claims|tables`;
+host LLM writes the prose. `search_source` is deterministic lexical search by
+default; pass `hybrid: true` (MCP) or `--hybrid` (CLI) to opt into BM25 + local
+Model2Vec reranking. A hybrid result reports `ranking: "hybrid"` with per-hit
+`lexical`/`semantic` scores, or `ranking: "lexical"` plus
+`fallback: "model2vec-unavailable"` when the model directory is absent. For
+smaller reads use `section_brief` (level: chapter/section/heading) and
+`read-section --mode full|summary|claims|tables`;
 both accept `--max-tokens` or `--max-chars`. `max_tokens` is a hard payload
 budget: the response is truncated with `truncated: true`, `next_offset` and the
 full character count instead of silently returning the full section.
@@ -670,6 +675,13 @@ claims inside answers and prose are included.
 
 The summary line uses the scoped `missing` count; `unreferenced_total` is the
 whole-guide backlog.
+
+Semantic similarity is advisory only. `semantic: "model2vec"` and
+`semantic_similarity` never set `verified: true`: verification still requires
+deterministic unique-term recall ≥0.60 with at least two matched terms and no
+number/date/unit conflict. When lexical support is missing, `semantic_snippet`
+may name the closest sentence to help recall, but the claim remains unverified
+and `reason` says the support was not lexical.
 
 `cards` pairs `::: recall` and `::: answer` blocks in document order and writes
 an Anki-compatible CSV with `front,back,tags,source`. `::: definition` and

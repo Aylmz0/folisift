@@ -30,6 +30,7 @@ folisift-cli / mcp            CLI and stdio MCP tools
 | Parse | `crates/folisift-parse/` | liteparse adapter, inventory, coverage, screenshots, visual candidates/assets, visual-audit validation, `GuidePlan` builder, CLI-only OCR sidecar. |
 | Render | `crates/folisift-render/` | Markdown/directives, style registry, Typst world, PDF. |
 | Build | `crates/folisift-build/` | Shared build orchestration, typed gates, restyle invalidation for CLI/MCP. |
+| Links | `crates/folisift-links/` | Local Model2Vec section links, TF-IDF topic labels and opt-in hybrid BM25 source search; no network. |
 | MCP | `crates/folisift-mcp/` | stdio tools, resources and prompt. |
 | CLI | `crates/folisift-cli/` | `folisift` binary. |
 | Templates | `templates/paper.typ`, `clean.typ`, `revision.typ` | Engine-owned layouts; paper is the legacy parity layout, revision is the exam-revision/organiser layout. |
