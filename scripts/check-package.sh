@@ -4,7 +4,6 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 MODEL_NAME="$(scripts/sidecar-pins.sh model-name)"
-OCR_LANG="$(scripts/sidecar-pins.sh ocr-language)"
 ARCHIVE="${FOLISIFT_ARCHIVE:-$(ls -1t target/package/folisift-v*-linux-*.tar.gz | head -1)}"
 [ -f "$ARCHIVE" ] || { echo "package check failed: archive not found: $ARCHIVE" >&2; exit 1; }
 TMP="$(mktemp -d)"
@@ -13,12 +12,16 @@ tar -xzf "$ARCHIVE" -C "$TMP"
 BIN="$(find "$TMP" -maxdepth 2 -type f -name folisift | head -1)"
 ROOT="$(dirname "$BIN")"
 
-for required in SIDECARS.sha256 SIDECARS.txt libpdfium.so d2 "models/${MODEL_NAME}/manifest.json" "tessdata/${OCR_LANG}.traineddata"; do
+for required in SIDECARS.sha256 SIDECARS.txt libpdfium.so d2 "models/${MODEL_NAME}/manifest.json" tessdata; do
   [ -e "${ROOT}/${required}" ] || {
     echo "package check failed: missing ${required}" >&2
     exit 1
   }
 done
+find "${ROOT}/tessdata" -name '*.traineddata' -print -quit | grep -q . || {
+  echo "package check failed: no OCR traineddata bundled" >&2
+  exit 1
+}
 (
   cd "$ROOT"
   sha256sum -c --strict SIDECARS.sha256 >/dev/null

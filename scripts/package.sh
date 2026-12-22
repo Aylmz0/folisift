@@ -12,7 +12,6 @@ D2_VERSION="$(scripts/sidecar-pins.sh d2-version)"
 PDFIUM_VERSION="$(scripts/sidecar-pins.sh pdfium-version)"
 PDFIUM_SLUG="$(scripts/sidecar-pins.sh pdfium-slug)"
 MODEL_NAME="$(scripts/sidecar-pins.sh model-name)"
-OCR_LANG="$(scripts/sidecar-pins.sh ocr-language)"
 ARCH="$(uname -m)"
 NAME="folisift-v${VERSION}-linux-${ARCH}"
 STAGE="target/package/${NAME}"
@@ -47,16 +46,28 @@ cp LICENSE THIRD_PARTY_NOTICES.md PDFIUM-LICENSE.txt "$STAGE/"
 ARTIFACTS=("folisift=file:folisift:${VERSION}")
 
 TESSDATA="${FOLISIFT_TESSDATA_DIR:-data/tessdata}"
-TRAINED="${TESSDATA}/${OCR_LANG}.traineddata"
-if [ -f "$TRAINED" ] && [ -f "${TRAINED}.sha256" ]; then
-  (cd "$TESSDATA" && sha256sum -c "${OCR_LANG}.traineddata.sha256")
+OCR_FILES=()
+if [ -d "$TESSDATA" ]; then
+  for trained in "$TESSDATA"/*.traineddata; do
+    [ -f "$trained" ] || continue
+    [ -f "${trained}.sha256" ] ||
+      fail "OCR manifest is missing: ${trained}.sha256; record the verified hash next to the asset"
+    (cd "$TESSDATA" && sha256sum -c "$(basename "$trained").sha256")
+    OCR_FILES+=("$trained")
+  done
+fi
+if [ "${#OCR_FILES[@]}" -gt 0 ]; then
   mkdir -p "$STAGE/tessdata"
-  cp "$TRAINED" "$STAGE/tessdata/"
-  ARTIFACTS+=("ocr=dir:tessdata:tesseract-${OCR_LANG}")
+  OCR_LANGS=()
+  for trained in "${OCR_FILES[@]}"; do
+    cp "$trained" "$STAGE/tessdata/"
+    OCR_LANGS+=("$(basename "$trained" .traineddata)")
+  done
+  ARTIFACTS+=("ocr=dir:tessdata:tesseract-$(IFS=,; echo "${OCR_LANGS[*]}")")
 elif [ "${ALLOW_NO_OCR:-0}" = "1" ]; then
   say "warning: offline OCR assets not found at ${TESSDATA}; archive has no OCR assets (ALLOW_NO_OCR=1)"
 else
-  fail "offline OCR asset or its manifest is missing: ${TRAINED}{,.sha256}; put the verified ${OCR_LANG}.traineddata there or set FOLISIFT_TESSDATA_DIR"
+  fail "offline OCR assets are missing from ${TESSDATA}; add verified <language>.traineddata + .sha256 or set FOLISIFT_TESSDATA_DIR"
 fi
 
 MODEL_DIR="${FOLISIFT_MODEL_DIR:-models/${MODEL_NAME}}"

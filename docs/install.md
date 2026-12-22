@@ -27,7 +27,7 @@ folisift              # CLI and MCP server
 libpdfium.so          # source PDF/text extraction
 d2                    # pinned v0.12.0, authoring only
 models/               # int8 model2vec model for local semantic links
-tessdata/             # offline OCR assets (Turkish traineddata)
+tessdata/             # offline OCR assets (verified traineddata)
 SIDECARS.sha256       # per-file hashes for every bundled sidecar
 SIDECARS.txt          # resolved artifact names and versions
 LICENSE
@@ -66,7 +66,7 @@ sources, never duplicated in the scripts:
 | `libpdfium.so` | `PDFIUM_VERSION` in `crates/folisift-parse/src/pdfium.rs` | `target/package/pdfium-<slug>.sha256` (written by `scripts/fetch-pdfium.sh`) |
 | `d2` | `D2_VERSION` in `crates/folisift-render/src/diagram.rs` | `target/package/d2-<version>.sha256` (written by `scripts/fetch-d2.sh`) |
 | `models/potion-multilingual-128M-int8` | `DEFAULT_MODEL` in `crates/folisift-links/src/lib.rs` | the model's own `manifest.json` |
-| `tessdata/tur.traineddata` | `FOLISIFT_OCR_LANG` (default `tur`) | `data/tessdata/tur.traineddata.sha256` |
+| `tessdata/<language>.traineddata` | traineddata files present in `FOLISIFT_TESSDATA_DIR` (engine supports `tur` and `eng`) | one `<language>.traineddata.sha256` per file |
 
 Populate the local artifacts once:
 
@@ -74,8 +74,8 @@ Populate the local artifacts once:
 ./scripts/fetch-d2.sh          # verifies the pinned D2 archive, records the binary hash
 ./scripts/fetch-pdfium.sh      # verifies the pinned PDFium archive, records the library hash
 ./scripts/prepare-model2vec.sh # downloads once, writes the model manifest
-# OCR: put a verified tur.traineddata in data/tessdata/ and record its hash:
-(cd data/tessdata && sha256sum tur.traineddata > tur.traineddata.sha256)
+# OCR: put verified traineddata in data/tessdata/ and record each hash:
+(cd data/tessdata && for f in *.traineddata; do sha256sum "$f" > "$f.sha256"; done)
 ```
 
 `make package` fails closed with a clear error when an artifact or manifest is
@@ -167,7 +167,8 @@ cargo build -p folisift-cli --features ocr-tesseract
 tesseract build toolchain. Keep the normal release/acceptance gate on the
 default feature set and run the OCR feature in its own CI job. Local OCR also
 needs traineddata on the host (`FOLISIFT_TESSDATA_DIR`, `TESSDATA_PREFIX`,
-`data/tessdata`, `~/.local/lib/folisift/tessdata` or the tesseract-rs build
+`data/tessdata`, the installed sidecar next to the binary,
+`~/.local/lib/folisift/tessdata` or the tesseract-rs build
 cache); nothing is downloaded at runtime. `doctor` reports the resolved
 directory, languages and `network:false`/`download:false`. For the CLI-only
 HTTP OCR server path:

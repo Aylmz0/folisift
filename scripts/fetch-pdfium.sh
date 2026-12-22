@@ -7,10 +7,10 @@ VERSION="$(scripts/sidecar-pins.sh pdfium-version)"
 SLUG="$(scripts/sidecar-pins.sh pdfium-slug)"
 ARCH="$(uname -m)"
 case "${VERSION}:${ARCH}" in
-  chromium/8058:x86_64|chromium/8058:amd64)
+  chromium/8193:x86_64|chromium/8193:amd64)
     ASSET="pdfium-linux-x64.tgz"
-    URL="https://github.com/run-llama/pdfium-binaries/releases/download/chromium%2F8058/pdfium-linux-x64.tgz"
-    SUM="2dd418a8974dbb373ad281f99b6f95ed02e01b1a2bb2e05e772c80b7587577b5"
+    URL="https://github.com/run-llama/pdfium-binaries/releases/download/chromium%2F8193/pdfium-linux-x64.tgz"
+    SUM="710f32f225a40161fe08d0abadb900661a85a7995ce618d7e56825ec6521df75"
     PLATFORM="pdfium-linux-x64"
     ;;
   *)
