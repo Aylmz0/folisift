@@ -114,7 +114,14 @@ pub fn default_tessdata_dir(root: &Path) -> Option<PathBuf> {
             .map(PathBuf::from)
             .map(|home| home.join(suffix))
     };
-    [root.join("data/tessdata")]
+    let mut candidates = vec![root.join("data/tessdata")];
+    if let Some(parent) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        candidates.push(parent.join("tessdata"));
+    }
+    candidates
         .into_iter()
         .chain(from_home(".local/lib/folisift/tessdata"))
         .chain(from_home(".tesseract-rs/tessdata"))

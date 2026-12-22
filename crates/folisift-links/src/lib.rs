@@ -1,7 +1,9 @@
-//! Local, review-only semantic links between layout-block sections.
+//! Local, review-only semantic helpers: section links, topic labels and
+//! opt-in hybrid source search.
 
 mod link;
 mod model;
+mod search;
 mod section;
 mod store;
 mod topics;
@@ -10,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use link::Result;
 
-pub use link::{Embedder, Link, LinkIndex, LinkOptions, LinkReport};
+pub use link::Result as LinkResult;
+pub use link::{Embedder, Error as LinkError, Link, LinkIndex, LinkOptions, LinkReport};
 
 pub const DEFAULT_MODEL: &str = "potion-multilingual-128M-int8";
 
@@ -72,6 +75,11 @@ pub fn find_model_dir(workspace_root: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_dir())
 }
 pub use model::{Model2VecEmbedder, verify_model_dir};
+pub use search::{
+    HYBRID_LEXICAL_WEIGHT, HYBRID_MAX_PAGE_CHARS, HYBRID_MIN_SIMILARITY, HYBRID_RANKING,
+    HYBRID_SEMANTIC_WEIGHT, LEXICAL_RANKING, MODEL_UNAVAILABLE_FALLBACK, search_source_hybrid,
+    search_source_hybrid_cached,
+};
 pub use section::{
     Section, SectionCandidate, SectionResolution, SectionResolver, read_section_alias,
     resolve_section_alias, sections_from_layout,

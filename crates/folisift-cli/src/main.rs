@@ -374,6 +374,9 @@ enum Command {
         limit: Option<usize>,
         #[arg(long)]
         context_chars: Option<usize>,
+        /// Opt into hybrid BM25 + local Model2Vec ranking.
+        #[arg(long)]
+        hybrid: bool,
     },
     /// Render PDF pages to PNG files for visual inspection.
     RenderPages {
@@ -3103,10 +3106,27 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             query,
             limit,
             context_chars,
+            hybrid,
         } => {
             let source = workspace.resolve_read(source)?;
             let cache = SourceCache::new(workspace.root().join("data/cache"));
-            let result = search_source(&cache, &source, &query, limit, context_chars).await?;
+            let result = if hybrid {
+                let model = match find_model_dir(workspace.root()) {
+                    Some(dir) => Some(Model2VecEmbedder::load(&dir)?),
+                    None => None,
+                };
+                folisift_links::search_source_hybrid_cached(
+                    &cache,
+                    &source,
+                    &query,
+                    limit,
+                    context_chars,
+                    model.as_ref().map(|model| model as &dyn Embedder),
+                )
+                .await?
+            } else {
+                search_source(&cache, &source, &query, limit, context_chars).await?
+            };
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::RenderPages {

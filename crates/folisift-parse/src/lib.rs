@@ -94,7 +94,8 @@ pub use revision_coverage::{
 };
 pub use source_cache::{LITEPARSE_VERSION, PageText, SourceCache, SourceText};
 pub use source_read::{
-    ReadSourceResult, SearchHit, SearchSourceResult, read_source, read_source_at, search_source,
+    ReadSourceResult, SearchHit, SearchSourceResult, page_heading, query_snippet, read_source,
+    read_source_at, search_source,
 };
 pub use table::{BBox, ExtractedTable, extract_tables};
 pub use text::LOW_TEXT_THRESHOLD;

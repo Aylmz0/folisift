@@ -10,23 +10,24 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::link::{Embedder, Error, Result};
+use crate::link::{Embedder, Error, Result, cosine};
 use crate::model::Model2VecEmbedder;
 use crate::section::normalize_heading;
 use folisift_parse::Inventory;
 
 pub const TOPIC_LABEL_SOURCE: &str = "tfidf-heading-terms";
-pub const TOPIC_LABELER_VERSION: &str = "tfidf-heading-v1";
-pub const TOPIC_TOKENIZER_VERSION: &str = "nfkc-tr-alnum-v1";
-pub const TOPIC_STOPWORDS_VERSION: &str = "tr-en-slide-v1";
-pub const TOPIC_CACHE_VERSION: u32 = 1;
+pub const TOPIC_LABELER_VERSION: &str = "tfidf-heading-v2";
+pub const TOPIC_TOKENIZER_VERSION: &str = "nfkc-tr-alnum-v2";
+pub const TOPIC_STOPWORDS_VERSION: &str = "tr-en-slide-v2";
+pub const TOPIC_CACHE_VERSION: u32 = 2;
 
 static TR_STOPWORDS: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
     "acaba ama ancak arasında aşağıdaki az bazı ben bir birçok böyle bölüm bu bunlar \
      da daha de değil ders diğer dört eğer ekim eylül gibi giriş haziran için iki ile ise kasım \
      kadar karşı ki kim konu mart mayıs nasıl ne neden nerede o olan olarak on onlar ocak oturum \
      önce örneğin şey sekiz sonra sunum slide slayt şubat tamam tarafından tüm üç üzerine var ve \
-     ya yani ağustos aralık temmuz"
+     ya yani ağustos aralık temmuz nisan pazartesi salı çarşamba perşembe cuma cumartesi pazar \
+     şekil tablo denklem formül örnek kısım ek slaytı slaytlar"
         .split_whitespace()
         .collect()
 });
@@ -38,7 +39,9 @@ static EN_STOPWORDS: LazyLock<BTreeSet<&'static str>> = LazyLock::new(|| {
      november now october of off on once one only or other our ours ourselves out over own page \
      presentation same section september she should slide so some such than that the their theirs \
      them themselves then there these they this those through to topic under until up us very was we \
-     were what when where which while who whom why will with would you your yours yourself yourselves"
+     were what when where which while who whom why will with would you your yours yourself yourselves \
+     february april figure table equation example appendix monday tuesday wednesday thursday friday \
+     saturday sunday"
         .split_whitespace()
         .collect()
 });
@@ -414,11 +417,34 @@ fn heading_tokens(heading: &str) -> Vec<String> {
         .filter(|token| {
             token.chars().count() >= 2
                 && !token.chars().all(|character| character.is_ascii_digit())
+                && !is_formula_token(token)
                 && !TR_STOPWORDS.contains(token)
                 && !EN_STOPWORDS.contains(token)
         })
         .map(str::to_string)
         .collect()
+}
+
+fn is_formula_token(token: &str) -> bool {
+    // Superscript/subscript residue such as x² or H₂O, and short variable
+    // names such as x2 or n1, are formula noise rather than topic words.
+    token.chars().any(is_superscript_or_subscript)
+        || (token
+            .chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && token
+                .chars()
+                .skip(1)
+                .all(|character| character.is_ascii_digit())
+            && token.chars().count() <= 3)
+}
+
+fn is_superscript_or_subscript(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x00B2..=0x00B3 | 0x00B9 | 0x2070..=0x209F | 0x1D2C..=0x1D6A
+    )
 }
 
 fn strip_citations_and_formulas(heading: &str) -> String {
@@ -432,7 +458,52 @@ fn strip_citations_and_formulas(heading: &str) -> String {
         }
         out.push(' ');
     }
-    out
+    strip_leading_numbering(&out)
+}
+
+/// Remove leading section enumerators such as `1.1`, `B6`, `IV` or `3.`.
+fn strip_leading_numbering(text: &str) -> String {
+    let text = normalize_heading(text);
+    let tokens = text.split_whitespace().collect::<Vec<_>>();
+    let mut start = 0;
+    while start < tokens.len() && is_enumerator(tokens[start]) {
+        start += 1;
+    }
+    tokens[start..].join(" ")
+}
+
+fn is_enumerator(token: &str) -> bool {
+    if token.chars().all(|character| character.is_ascii_digit()) {
+        return true;
+    }
+    let mut chars = token.chars();
+    if let Some(first) = chars.next()
+        && first.is_ascii_alphabetic()
+        && chars.clone().next().is_some()
+        && chars.clone().all(|character| character.is_ascii_digit())
+    {
+        // B6, a1, pd2: a short letter prefix followed only by digits.
+        return token.chars().count() <= 4;
+    }
+    matches!(
+        token,
+        "ii" | "iii"
+            | "iv"
+            | "vi"
+            | "vii"
+            | "viii"
+            | "ix"
+            | "xi"
+            | "xii"
+            | "xiii"
+            | "xiv"
+            | "xv"
+            | "xvi"
+            | "xvii"
+            | "xviii"
+            | "xix"
+            | "xx"
+    )
 }
 
 fn strip_citations(heading: &str) -> String {
@@ -453,7 +524,7 @@ fn strip_citations(heading: &str) -> String {
         {
             let end = index + 1 + relative_end;
             let content = characters[index + 1..end].iter().collect::<String>();
-            if looks_like_citation(&content) {
+            if looks_like_citation(&content) || looks_like_formula(&content) {
                 out.push(' ');
                 index = end + 1;
                 continue;
@@ -495,6 +566,51 @@ fn looks_like_citation(content: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+}
+
+fn looks_like_formula(content: &str) -> bool {
+    let content = content.trim();
+    if content.is_empty() {
+        return false;
+    }
+    if content.chars().any(|character| {
+        matches!(
+            character,
+            '=' | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '^'
+                | '<'
+                | '>'
+                | '≤'
+                | '≥'
+                | '≈'
+                | '≠'
+                | '∑'
+                | '∏'
+                | '∫'
+                | '√'
+                | '±'
+                | '×'
+                | '÷'
+        )
+    }) {
+        return true;
+    }
+    let tokens = normalize_heading(content)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    !tokens.is_empty()
+        && tokens.iter().all(|token| {
+            token.chars().count() == 1
+                || token.chars().all(|character| character.is_ascii_digit())
+                || matches!(
+                    token.as_str(),
+                    "log" | "ln" | "sin" | "cos" | "tan" | "exp" | "lim" | "max" | "min" | "mod"
+                )
+        })
 }
 
 fn formula_cut(segment: &str) -> Option<usize> {
@@ -546,7 +662,15 @@ fn formula_cut(segment: &str) -> Option<usize> {
             && !TR_STOPWORDS.contains(&token)
             && !EN_STOPWORDS.contains(&token)
     });
-    Some(if has_natural_prefix { cut } else { 0 })
+    if strong_operator.is_some() {
+        Some(if has_natural_prefix { cut } else { 0 })
+    } else if has_natural_prefix {
+        Some(cut)
+    } else {
+        // A weak operator in a numeric list ("1957 - FORTRAN") is not a
+        // formula boundary; keep the words and let token filtering drop digits.
+        None
+    }
 }
 
 fn detect_label_language(rows: &[TopicHeading]) -> &'static str {
@@ -575,17 +699,6 @@ fn normalize_label_language(language: &str) -> &'static str {
 
 fn legacy_version() -> String {
     "legacy".to_string()
-}
-
-fn cosine(left: &[f32], right: &[f32]) -> f32 {
-    let dot = left.iter().zip(right).map(|(a, b)| a * b).sum::<f32>();
-    let ln = left.iter().map(|value| value * value).sum::<f32>().sqrt();
-    let rn = right.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if ln == 0.0 || rn == 0.0 {
-        0.0
-    } else {
-        dot / (ln * rn)
-    }
 }
 
 fn centroid(vectors: &[Vec<f32>], members: &[usize]) -> Vec<f32> {
@@ -762,6 +875,32 @@ mod tests {
         assert_eq!(
             heading_tokens("İSTANBUL ① ² ³ [12] λ = 2x + 3"),
             vec!["istanbul"]
+        );
+    }
+
+    #[test]
+    fn tokenizer_strips_dates_section_numbers_and_formula_noise() {
+        assert_eq!(
+            heading_tokens("Şekil 2.3: Sözleşme akışı"),
+            vec!["sözleşme", "akışı"]
+        );
+        assert_eq!(
+            heading_tokens("IV. Bölüm - 25 Kasım 2026 Pazartesi"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            heading_tokens("O(n log n) karmaşıklığı"),
+            vec!["karmaşıklığı"]
+        );
+        assert_eq!(heading_tokens("H₂O ve x²"), vec!["h2o"]);
+        assert_eq!(heading_tokens("x² + y²"), Vec::<String>::new());
+        assert_eq!(
+            heading_tokens("1957 - FORTRAN 1959 - COBOL, ALGOL 1962 - SIMULA"),
+            vec!["fortran", "cobol", "algol", "simula"]
+        );
+        assert_eq!(
+            heading_tokens("B6.4 Bağlama kavramı"),
+            vec!["bağlama", "kavramı"]
         );
     }
 

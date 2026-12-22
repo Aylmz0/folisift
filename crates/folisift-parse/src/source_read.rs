@@ -44,6 +44,12 @@ pub struct SearchHit {
     pub section: Option<String>,
     pub snippet: String,
     pub score: usize,
+    /// Normalized BM25 component when hybrid ranking is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lexical: Option<f32>,
+    /// Advisory Model2Vec cosine similarity when hybrid ranking is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -62,6 +68,17 @@ pub struct SearchSourceResult {
     pub text_normalization_version: u32,
     pub font_mapping_version: u32,
     pub hint: Option<String>,
+    /// Ranking method: `lexical` is the deterministic default, `hybrid` adds
+    /// optional local Model2Vec similarity.
+    #[serde(default = "default_ranking")]
+    pub ranking: String,
+    /// Why a requested hybrid ranking fell back to lexical, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+fn default_ranking() -> String {
+    "lexical".to_string()
 }
 
 pub async fn read_source(
@@ -252,8 +269,10 @@ pub fn search_from_source(
             page: page.page,
             heading,
             section,
-            snippet: snippet(&page.text, &terms, context_chars),
+            snippet: query_snippet(&page.text, &terms, context_chars),
             score,
+            lexical: None,
+            semantic: None,
         });
     }
 
@@ -299,6 +318,8 @@ pub fn search_from_source(
         text_normalization_version: source.text_normalization_version,
         font_mapping_version: source.font_mapping_version,
         hint,
+        ranking: default_ranking(),
+        fallback: None,
     })
 }
 
@@ -318,7 +339,7 @@ fn normalize(text: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn page_heading(text: &str) -> (Option<String>, Option<String>) {
+pub fn page_heading(text: &str) -> (Option<String>, Option<String>) {
     for line in text
         .lines()
         .map(str::trim)
@@ -342,7 +363,7 @@ fn page_heading(text: &str) -> (Option<String>, Option<String>) {
     (None, None)
 }
 
-fn snippet(text: &str, terms: &[&str], context_chars: usize) -> String {
+pub fn query_snippet(text: &str, terms: &[&str], context_chars: usize) -> String {
     let normalized = normalize(text);
     let Some(first) = terms.iter().filter_map(|term| normalized.find(term)).min() else {
         return truncate_chars(text, context_chars);
