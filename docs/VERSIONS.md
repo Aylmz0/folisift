@@ -6,7 +6,7 @@ table.
 
 | Tag | Date | Build | Commit | PDFium | What changed |
 |---|---|---:|---|---|---|
-| `v0.27.0` | 2026-11-27 | pending tag | working tree | `chromium/8058` | V6 feedback close-out: derived `GuidePlan` and source-scope modes, typed build gates with safe failed-build publication, rendered-artifact/body-frame/glyph/TOC destination audits, safe grouped table pagination, font-program-aware PUA normalization, canonical visual candidates with schema-2 provenance and plan/seed/apply/review, restyle invalidation and D2 fit/escaping, local OCR sidecars with `visual_read`, deterministic topic labels and section aliases, deterministic lexical citation verdicts with advisory local semantic similarity, source-aware plan review, portable v6 harness and executable backup/restore. MCP schema 22 with 43 tools. Human quality-review sign-off remains required. |
+| `v0.27.0` | 2026-11-27 | pending tag | working tree | `chromium/8193` | V6 feedback close-out: derived `GuidePlan` and source-scope modes, typed build gates with safe failed-build publication, rendered-artifact/body-frame/glyph/TOC destination audits, safe grouped table pagination, font-program-aware PUA normalization, canonical visual candidates with schema-2 provenance and plan/seed/apply/review, restyle invalidation and D2 fit/escaping, local OCR sidecars with `visual_read`, deterministic topic labels and section aliases, deterministic lexical citation verdicts with advisory local semantic similarity, source-aware plan review, portable v6 harness and executable backup/restore, opt-in hybrid BM25 + Model2Vec source search with lexical fallback, advisory semantic citation recall, cleaner TF-IDF topic labels, and manifest-verified full-sidecar packaging. MCP schema 22 with 43 tools. Human quality-review sign-off remains required. |
 | `v0.24.0` | 2026-11-08 | 271 | tag `v0.24.0` | `chromium/8058` | V5 feedback close-out: canonical greenfield outline (including unnumbered slide headings), ranked coverage manifest with review adoption, budget-preserving `read_source`, inline/table-cell section resolver, `guide_status`/coverage parity with `data/inventory.json`, format-correct `visual_extract`, scoped citation counts, `visual.status`/`gate_result`, normalized source references, embedded normative resources, one-pass `visual_decision` validation, cards parity, and the style matrix in `doctor`/`style list`. Strict audit passes on the 26/10/19 production PDFs. Schema 19 with 41 tools. |
 | `v0.23.2` | 2026-11-06 | 248 | tag `v0.23.2` | `chromium/8058` | Audit patch: stale `visual-candidates.json` scorer/source-digest detection, full v4AGENT harness in `make acceptance`, and MCP instruction regression test. No schema change; 41 tools at schema 19. |
 | `v0.23.1` | 2026-11-06 | 245 | tag `v0.23.1` | `chromium/8058` | Installer patch: `FOLISIFT_VERSION` accepts `0.23.1` or `v0.23.1`, resolves the versioned release asset name, and installs the `v0.23.0` feature set unchanged. No engine or schema change. |
@@ -256,7 +256,8 @@ table.
   22-page reference, and `make parity` checks the page map plus layout audit.
 - `v0.2.0` is the LLM-hands release: the server provides bounded source text,
   search and content-aware coverage; the host agent still writes all prose.
-- The release archive contains `folisift`, PDFium, D2, the semantic model and
-  the license/notice files. See ADR-0005.
+- The release archive contains `folisift`, PDFium, D2, the semantic model,
+  offline OCR assets and the license/notice files, with `SIDECARS.sha256`
+  covering every bundled sidecar. See ADR-0005 and `docs/install.md`.
 - Do not tag an unreleased row without running the checklist in
   `docs/agents/versioning.md`.

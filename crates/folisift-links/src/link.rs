@@ -22,7 +22,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-pub trait Embedder {
+pub trait Embedder: Send + Sync {
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;
 }
 
@@ -339,7 +339,7 @@ fn tokens(text: &str) -> std::collections::BTreeSet<String> {
         .collect()
 }
 
-fn cosine(left: &[f32], right: &[f32]) -> f32 {
+pub(crate) fn cosine(left: &[f32], right: &[f32]) -> f32 {
     if left.len() != right.len() || left.is_empty() {
         return 0.0;
     }

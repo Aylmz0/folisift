@@ -506,6 +506,8 @@ pub struct SearchSourceParams {
     pub query: String,
     pub limit: Option<usize>,
     pub context_chars: Option<usize>,
+    /// Opt into hybrid BM25 + local Model2Vec ranking; lexical order is the default.
+    pub hybrid: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1287,15 +1289,34 @@ impl FolisiftServer {
             .resolve_source(&params.source)
             .map_err(|error| error.to_string())?;
         let cache = SourceCache::new(self.workspace.root().join("data/cache"));
-        let result = search_source_text(
-            &cache,
-            &source,
-            &params.query,
-            params.limit,
-            params.context_chars,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let result = if params.hybrid.unwrap_or(false) {
+            let model = match find_model_dir(self.workspace.root()) {
+                Some(dir) => {
+                    Some(Model2VecEmbedder::load(&dir).map_err(|error| error.to_string())?)
+                }
+                None => None,
+            };
+            folisift_links::search_source_hybrid_cached(
+                &cache,
+                &source,
+                &params.query,
+                params.limit,
+                params.context_chars,
+                model.as_ref().map(|model| model as &dyn Embedder),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        } else {
+            search_source_text(
+                &cache,
+                &source,
+                &params.query,
+                params.limit,
+                params.context_chars,
+            )
+            .await
+            .map_err(|error| error.to_string())?
+        };
         let value = serde_json::to_value(result).map_err(|error| error.to_string())?;
         Ok(Json(value))
     }
@@ -3847,17 +3868,16 @@ impl FolisiftServer {
                     let start_page = reference.page;
                     let end_page = reference.end_page.unwrap_or(start_page).max(start_page);
                     for page in start_page..=end_page.min(start_page.saturating_add(19)) {
-                        let mut verification = pages
+                        let verification = pages
                             .get(&reference.source)
                             .and_then(|pages| pages.get(&page))
-                            .and_then(|text| verify_claim(text, &claim.text));
-                        if let (Some(model), Some(value)) = (&semantic_model, verification.as_mut())
-                            && let Some(snippet) = value.snippet.clone()
-                            && let Some(similarity) = advisory_similarity(model, &claim.text, &snippet)
-                        {
-                            value.semantic = "model2vec".to_string();
-                            value.semantic_similarity = Some(similarity);
-                        }
+                            .and_then(|text| {
+                                verify_claim(
+                                    text,
+                                    &claim.text,
+                                    semantic_model.as_ref().map(|model| model as &dyn Embedder),
+                                )
+                            });
                         reference_rows.push(json!({
                             "source": reference.source,
                             "page": page,
@@ -3872,6 +3892,7 @@ impl FolisiftServer {
                             "numeric_conflict": verification.as_ref().is_some_and(|value| value.numeric_conflict),
                             "semantic": verification.as_ref().map_or("unavailable".to_string(), |value| value.semantic.clone()),
                             "semantic_similarity": verification.as_ref().and_then(|value| value.semantic_similarity),
+                            "semantic_snippet": verification.as_ref().and_then(|value| value.semantic_candidate.clone()),
                         }));
                     }
                 }
@@ -5735,6 +5756,8 @@ struct ClaimVerification {
     numeric_conflict: bool,
     semantic: String,
     semantic_similarity: Option<f64>,
+    /// Best semantically similar sentence when lexical support is missing.
+    semantic_candidate: Option<String>,
 }
 
 fn verification_rank(row: &Value) -> (u8, u8, usize) {
@@ -5749,7 +5772,11 @@ fn verification_rank(row: &Value) -> (u8, u8, usize) {
     (verified, confidence, terms)
 }
 
-fn verify_claim(text: &str, claim: &str) -> Option<ClaimVerification> {
+fn verify_claim(
+    text: &str,
+    claim: &str,
+    embedder: Option<&dyn Embedder>,
+) -> Option<ClaimVerification> {
     let terms = claim_terms(claim);
     if terms.is_empty() {
         return Some(ClaimVerification {
@@ -5763,6 +5790,7 @@ fn verify_claim(text: &str, claim: &str) -> Option<ClaimVerification> {
             numeric_conflict: false,
             semantic: "unavailable".to_string(),
             semantic_similarity: None,
+            semantic_candidate: None,
         });
     }
     let numeric_claim = numeric_tokens(claim);
@@ -5773,33 +5801,61 @@ fn verify_claim(text: &str, claim: &str) -> Option<ClaimVerification> {
             .collect::<Vec<_>>()
             .join(" "),
     );
-    let mut best: Option<(&str, Vec<String>)> = None;
-    for sentence in body
+    let sentences = body
         .split_inclusive(['.', '!', '?'])
         .map(str::trim)
         .filter(|sentence| sentence.chars().count() > 15)
-    {
+        .take(120)
+        .collect::<Vec<_>>();
+    let mut best: Option<(&str, Vec<String>)> = None;
+    for sentence in &sentences {
         let matched = terms
             .iter()
             .filter(|term| sentence.contains(term.as_str()))
             .cloned()
             .collect::<Vec<_>>();
         if matched.len() > best.as_ref().map_or(0, |(_, value)| value.len()) {
-            best = Some((sentence, matched));
+            best = Some((*sentence, matched));
         }
     }
+    let semantic = embedder.and_then(|embedder| {
+        semantic_similarity(
+            embedder,
+            claim,
+            &sentences,
+            best.as_ref().map(|(sentence, _)| *sentence),
+        )
+    });
+    let (mut semantic_candidate, semantic_similarity) = match semantic {
+        Some((candidate, similarity)) => (candidate, Some(similarity)),
+        None => (None, None),
+    };
+    if best.is_some() {
+        semantic_candidate = None;
+    }
+    let semantic_label = if semantic_similarity.is_some() {
+        "model2vec"
+    } else {
+        "unavailable"
+    };
     let Some((sentence, match_terms)) = best else {
+        let reason = if semantic_candidate.is_some() {
+            "semantic candidate only; no deterministic lexical support"
+        } else {
+            "no supporting sentence"
+        };
         return Some(ClaimVerification {
             snippet: None,
             match_terms: Vec::new(),
             confidence: "low".to_string(),
             verified: false,
-            reason: Some("no supporting sentence".to_string()),
+            reason: Some(reason.to_string()),
             lexical_recall: 0.0,
             lexical_support: false,
             numeric_conflict: false,
-            semantic: "unavailable".to_string(),
-            semantic_similarity: None,
+            semantic: semantic_label.to_string(),
+            semantic_similarity,
+            semantic_candidate,
         });
     };
     let lexical_recall = match_terms.len() as f64 / terms.len() as f64;
@@ -5832,17 +5888,51 @@ fn verify_claim(text: &str, claim: &str) -> Option<ClaimVerification> {
         lexical_recall,
         lexical_support,
         numeric_conflict,
-        semantic: "unavailable".to_string(),
-        semantic_similarity: None,
+        semantic: semantic_label.to_string(),
+        semantic_similarity,
+        semantic_candidate,
     })
 }
 
-fn advisory_similarity(model: &Model2VecEmbedder, claim: &str, snippet: &str) -> Option<f64> {
-    let vectors = model
-        .embed(&[claim.to_string(), snippet.to_string()])
-        .ok()?;
-    let left = vectors.first()?;
-    let right = vectors.get(1)?;
+/// Advisory only: returns the best semantic sentence when lexical support is
+/// missing, or the similarity of the lexical sentence. It never changes
+/// `verified`.
+fn semantic_similarity(
+    embedder: &dyn Embedder,
+    claim: &str,
+    sentences: &[&str],
+    lexical: Option<&str>,
+) -> Option<(Option<String>, f64)> {
+    if sentences.is_empty() {
+        return None;
+    }
+    let mut texts = Vec::with_capacity(sentences.len() + 1);
+    texts.push(claim.to_string());
+    texts.extend(sentences.iter().map(|sentence| (*sentence).to_string()));
+    let vectors = embedder.embed(&texts).ok()?;
+    if vectors.len() != texts.len() {
+        return None;
+    }
+    let query = vectors.first()?;
+    if let Some(lexical) = lexical
+        && let Some(index) = sentences.iter().position(|sentence| *sentence == lexical)
+    {
+        return cosine_similarity(query, &vectors[index + 1]).map(|value| (None, value));
+    }
+    vectors
+        .iter()
+        .skip(1)
+        .enumerate()
+        .filter_map(|(index, vector)| cosine_similarity(query, vector).map(|value| (index, value)))
+        .max_by(|left, right| {
+            left.1
+                .total_cmp(&right.1)
+                .then_with(|| right.0.cmp(&left.0))
+        })
+        .map(|(index, value)| (Some(sentences[index].to_string()), value))
+}
+
+fn cosine_similarity(left: &[f32], right: &[f32]) -> Option<f64> {
     if left.len() != right.len() || left.is_empty() {
         return None;
     }
@@ -7044,7 +7134,7 @@ pub async fn serve_http_profile(
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTHORING_SPEC, DESIGN_SYSTEM, DIAGRAM_RULES, OutputOptions, SERVER_INSTRUCTIONS,
+        AUTHORING_SPEC, DESIGN_SYSTEM, DIAGRAM_RULES, Embedder, OutputOptions, SERVER_INSTRUCTIONS,
         citation_snippet, citation_summary, content_stats, effective_read_chars, is_loopback,
         normalize_input_schema, normalize_output_schema, prepare_derived_artifacts,
         section_not_found, shape_response, shrink_to_budget, source_scope_mode_hint,
@@ -7289,7 +7379,7 @@ mod tests {
     fn verify_claim_skips_headers_and_scores_the_sentence() {
         let text = "İş ve Sosyal Güvenlik Hukuku - Ders Notları\nSayfa 14\n\nAlt işveren, asıl işverenden iş alan ve kendi işçilerini çalıştıran işverendir.\n\n14";
         let claim = "Alt işveren, asıl işverenden iş alan işverendir.";
-        let result = verify_claim(text, claim).expect("verification");
+        let result = verify_claim(text, claim, None).expect("verification");
         assert!(result.verified, "{result:?}");
         let snippet = result.snippet.as_deref().unwrap_or_default();
         assert!(snippet.contains("alt işveren"), "{snippet}");
@@ -7318,10 +7408,50 @@ mod tests {
     fn numeric_conflict_and_advisory_semantics_do_not_fake_verification() {
         let text = "Önceki cümle. Alt işveren 2020 yılında işçilerini çalıştırır. Son cümle.";
         let claim = "Alt işveren 2026 yılında işçilerini çalıştırır.";
-        let result = verify_claim(text, claim).expect("verification");
+        let result = verify_claim(text, claim, Some(&FakeSemanticEmbedder)).expect("verification");
         assert!(result.numeric_conflict, "{result:?}");
         assert!(!result.verified, "{result:?}");
-        assert_eq!(result.semantic, "unavailable");
+        assert_eq!(result.semantic, "model2vec");
+        assert!(result.semantic_similarity.unwrap_or_default() > 0.9);
+    }
+
+    struct FakeSemanticEmbedder;
+
+    impl Embedder for FakeSemanticEmbedder {
+        fn embed(&self, texts: &[String]) -> folisift_links::LinkResult<Vec<Vec<f32>>> {
+            Ok(texts
+                .iter()
+                .map(|text| {
+                    let text = text.to_lowercase();
+                    if text.contains("denetim")
+                        || text.contains("korunur")
+                        || text.contains("işveren")
+                    {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn semantic_candidate_is_advisory_when_lexical_support_is_missing() {
+        let text = "İşçiler korunur ve gözetilir.";
+        let claim = "Denetim gereklidir.";
+        let result = verify_claim(text, claim, Some(&FakeSemanticEmbedder)).expect("verification");
+        assert!(!result.verified, "{result:?}");
+        assert!(result.snippet.is_none(), "{result:?}");
+        assert_eq!(result.semantic, "model2vec");
+        assert!(result.semantic_similarity.unwrap_or_default() > 0.9);
+        assert!(
+            result
+                .semantic_candidate
+                .as_deref()
+                .unwrap_or_default()
+                .contains("korunur")
+        );
     }
 
     #[test]
