@@ -27,12 +27,12 @@ jobs:
       # so the sidecar must be installed explicitly before the tests run.
       - name: Install PDFium
         run: |
-          dir="$HOME/.cache/pdfium-rs/chromium_8058/pdfium-linux-x64"
+          dir="$HOME/.cache/pdfium-rs/chromium_8193/pdfium-linux-x64"
           if [ ! -f "$dir/lib/libpdfium.so" ] || [ ! -d "$dir/include" ]; then
             mkdir -p "$dir"
             curl -fsSL --retry 3 -o "$RUNNER_TEMP/pdfium-linux-x64.tgz" \
-              "https://github.com/run-llama/pdfium-binaries/releases/download/chromium%2F8058/pdfium-linux-x64.tgz"
-            echo "2dd418a8974dbb373ad281f99b6f95ed02e01b1a2bb2e05e772c80b7587577b5  $RUNNER_TEMP/pdfium-linux-x64.tgz" | sha256sum -c -
+              "https://github.com/run-llama/pdfium-binaries/releases/download/chromium%2F8193/pdfium-linux-x64.tgz"
+            echo "710f32f225a40161fe08d0abadb900661a85a7995ce618d7e56825ec6521df75  $RUNNER_TEMP/pdfium-linux-x64.tgz" | sha256sum -c -
             tar -xzf "$RUNNER_TEMP/pdfium-linux-x64.tgz" -C "$dir"
           fi
           echo "PDFIUM_LIB_PATH=$dir/lib" >> "$GITHUB_ENV"

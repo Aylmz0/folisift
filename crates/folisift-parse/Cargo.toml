@@ -21,7 +21,7 @@ folisift-core = { path = "../folisift-core", version = "0.27.0" }
 image.workspace = true
 liteparse.workspace = true
 liteparse-pdfium.workspace = true
-liteparse-pdfium-sys = "1.13"
+liteparse-pdfium-sys = "1.19"
 libloading = "0.8"
 lopdf = { version = "0.42", default-features = false }
 regex.workspace = true

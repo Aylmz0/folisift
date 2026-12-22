@@ -246,17 +246,7 @@ fn normalize_page(
         if !is_pua_unicode(glyph.unicode) && !is_unwanted_control_unicode(glyph.unicode) {
             continue;
         }
-        let (resolution, _) =
-            glyph
-                .identity
-                .as_ref()
-                .map_or((FontCodeResolution::Uncorrelated, None), |identity| {
-                    mapping_for(
-                        identity.font_program_hash.as_deref(),
-                        identity.char_code,
-                        identity.unicode,
-                    )
-                });
+        let (resolution, _) = code_resolution(glyph.identity.as_ref());
         if let Some(identity) = &glyph.identity
             && let Some(resource) = &identity.font_resource
             && let Some(font) = raw_map.fonts.get(resource)
@@ -300,6 +290,20 @@ fn normalize_page(
     }
 
     normalize_text_items(page, &glyphs);
+}
+
+fn code_resolution(identity: Option<&GlyphIdentity>) -> (FontCodeResolution, Option<&'static str>) {
+    let Some(identity) = identity else {
+        return (FontCodeResolution::Uncorrelated, None);
+    };
+    if !identity.code_verified {
+        return (FontCodeResolution::Unknown, None);
+    }
+    mapping_for(
+        identity.font_program_hash.as_deref(),
+        identity.char_code,
+        identity.unicode,
+    )
 }
 
 fn normalize_text_items(page: &mut liteparse::types::Page, glyphs: &[PdfGlyph]) {
@@ -493,13 +497,17 @@ fn correlate_glyphs(raw: &[RawGlyphUse], glyphs: &mut [PdfGlyph]) -> Option<Stri
             font_program_hash: source.program_hash.clone(),
             font_resource: source.font_resource.clone(),
             has_to_unicode: source.has_to_unicode,
+            code_verified: true,
         });
     }
 
-    // PDFium omits some source glyphs (clipped/zero-height/decorative runs).
-    // Inside a gap bounded by mandatory matches, a single font resource is
-    // sufficient evidence for otherwise ambiguous repeated codes. Different
-    // resources in the same gap remain unresolved.
+    // PDFium omits some source glyphs (clipped/zero-height/decorative runs)
+    // and may report a different character code for a glyph than the content
+    // stream used. Inside a gap bounded by mandatory matches, a single
+    // embedded font program is sufficient evidence to attribute the program
+    // itself; the code is kept from PDFium and no Unicode replacement is
+    // claimed unless the reviewed corpus knows it. Different programs in the
+    // same gap remain unresolved.
     let mut next_anchor = 0usize;
     for &glyph_index in source_indices.iter() {
         while next_anchor < mandatory.len() && mandatory[next_anchor].1 < glyph_index {
@@ -515,23 +523,24 @@ fn correlate_glyphs(raw: &[RawGlyphUse], glyphs: &mut [PdfGlyph]) -> Option<Stri
         let raw_end = mandatory
             .get(next_anchor)
             .map_or(raw_len, |(raw_index, _)| *raw_index);
-        let Some(first) = raw.get(raw_start..raw_end).and_then(|gap| gap.first()) else {
+        let Some(gap) = raw.get(raw_start..raw_end).filter(|gap| !gap.is_empty()) else {
             continue;
         };
-        let same_resource = raw[raw_start..raw_end].iter().all(|source| {
+        let first = &gap[0];
+        let same_resource = gap.iter().all(|source| {
             source.program_hash == first.program_hash && source.font_resource == first.font_resource
         });
-        if same_resource
-            && raw[raw_start..raw_end]
+        if same_resource {
+            let code_verified = gap
                 .iter()
-                .any(|source| source.char_code == glyphs[glyph_index].char_code)
-        {
+                .any(|source| source.char_code == glyphs[glyph_index].char_code);
             glyphs[glyph_index].identity = Some(GlyphIdentity {
                 char_code: glyphs[glyph_index].char_code,
                 unicode: glyphs[glyph_index].unicode,
                 font_program_hash: first.program_hash.clone(),
                 font_resource: first.font_resource.clone(),
                 has_to_unicode: first.has_to_unicode,
+                code_verified,
             });
         }
     }
@@ -982,7 +991,7 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_glyph_order_is_not_guessed() {
+    fn mismatched_code_attributes_program_but_not_code_mapping() {
         let raw = vec![RawGlyphUse {
             char_code: 2,
             font_resource: Some("F1".to_string()),
@@ -992,6 +1001,66 @@ mod tests {
         let mut glyphs = vec![PdfGlyph {
             char_code: 1,
             unicode: 0xF06C,
+            generated: false,
+            bbox: None,
+            glyph_name: None,
+            identity: None,
+        }];
+        assert!(correlate_glyphs(&raw, &mut glyphs).is_some());
+        let identity = glyphs[0].identity.clone().expect("program attributed");
+        assert_eq!(identity.font_program_hash.as_deref(), Some("hash"));
+        assert_eq!(identity.char_code, 1);
+        assert!(!identity.code_verified);
+    }
+
+    #[test]
+    fn uniform_gap_attributes_every_program_glyph() {
+        let raw = (5..8)
+            .map(|char_code| RawGlyphUse {
+                char_code,
+                font_resource: Some("F1".to_string()),
+                program_hash: Some("hash-a".to_string()),
+                has_to_unicode: true,
+            })
+            .collect::<Vec<_>>();
+        let mut glyphs = (9..12)
+            .map(|char_code| PdfGlyph {
+                char_code,
+                unicode: 0xF0AE,
+                generated: false,
+                bbox: None,
+                glyph_name: None,
+                identity: None,
+            })
+            .collect::<Vec<_>>();
+        assert!(correlate_glyphs(&raw, &mut glyphs).is_some());
+        for glyph in &glyphs {
+            let identity = glyph.identity.clone().expect("program attributed");
+            assert_eq!(identity.font_program_hash.as_deref(), Some("hash-a"));
+            assert_eq!(identity.font_resource.as_deref(), Some("F1"));
+            assert!(!identity.code_verified);
+        }
+    }
+
+    #[test]
+    fn mixed_program_gap_stays_unresolved() {
+        let raw = vec![
+            RawGlyphUse {
+                char_code: 2,
+                font_resource: Some("F1".to_string()),
+                program_hash: Some("hash-a".to_string()),
+                has_to_unicode: true,
+            },
+            RawGlyphUse {
+                char_code: 3,
+                font_resource: Some("F2".to_string()),
+                program_hash: Some("hash-b".to_string()),
+                has_to_unicode: true,
+            },
+        ];
+        let mut glyphs = vec![PdfGlyph {
+            char_code: 4,
+            unicode: 0xF0AE,
             generated: false,
             bbox: None,
             glyph_name: None,
@@ -1055,6 +1124,30 @@ mod tests {
     }
 
     #[test]
+    fn unverified_code_is_unknown_not_mapped() {
+        let mut identity = GlyphIdentity {
+            char_code: 3,
+            unicode: 0xF06C,
+            font_program_hash: Some(
+                "b0df84b60e113778006ff5c5e5f0afee56d8902481019a57bbe5105cdd17bb37".to_string(),
+            ),
+            font_resource: Some("F5".to_string()),
+            has_to_unicode: true,
+            code_verified: true,
+        };
+        assert_eq!(
+            code_resolution(Some(&identity)).0,
+            FontCodeResolution::Mapped
+        );
+        identity.code_verified = false;
+        assert_eq!(
+            code_resolution(Some(&identity)).0,
+            FontCodeResolution::Unknown
+        );
+        assert_eq!(code_resolution(None).0, FontCodeResolution::Uncorrelated);
+    }
+
+    #[test]
     fn normalizes_items_and_words_before_projection() {
         let hash = "b0df84b60e113778006ff5c5e5f0afee56d8902481019a57bbe5105cdd17bb37";
         let glyph = PdfGlyph {
@@ -1074,6 +1167,7 @@ mod tests {
                 font_program_hash: Some(hash.to_string()),
                 font_resource: Some("F5".to_string()),
                 has_to_unicode: true,
+                code_verified: true,
             }),
         };
         let mut item = liteparse::TextItem {
@@ -1091,6 +1185,7 @@ mod tests {
             y: 10.0,
             width: 10.0,
             height: 10.0,
+            confidence: None,
         }];
         let mut page = liteparse::types::Page {
             page_number: 1,
@@ -1106,6 +1201,7 @@ mod tests {
             annotations: None,
             form_fields: None,
             structure_tree: None,
+            ..liteparse::types::Page::default()
         };
         normalize_text_items(&mut page, std::slice::from_ref(&glyph));
         assert_eq!(page.text_items[0].text, "λ");

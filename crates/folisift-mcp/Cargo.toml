@@ -6,10 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-[features]
-default = []
-ocr-tesseract = ["folisift-parse/ocr-tesseract"]
-
 [dependencies]
 axum.workspace = true
 blake3.workspace = true

@@ -8,7 +8,7 @@ pub const PDFIUM_DIR_ENV: &str = "FOLISIFT_PDFIUM_DIR";
 
 /// PDFium build pinned by `liteparse-pdfium-sys`. Keep this in sync with the
 /// sidecar release artifact.
-pub const PDFIUM_VERSION: &str = "chromium/8058";
+pub const PDFIUM_VERSION: &str = "chromium/8193";
 
 static INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
 
@@ -85,7 +85,7 @@ pub fn sidecar_path() -> Option<std::path::PathBuf> {
             std::env::var_os("HOME").and_then(|home| {
                 let root = PathBuf::from(home);
                 from_dir(root.join(".local/lib/folisift")).or_else(|| {
-                    from_dir(root.join(".cache/pdfium-rs/chromium_8058/pdfium-linux-x64/lib"))
+                    from_dir(root.join(".cache/pdfium-rs/chromium_8193/pdfium-linux-x64/lib"))
                 })
             })
         })

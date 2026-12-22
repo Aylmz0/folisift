@@ -13,8 +13,9 @@ bounding boxes, page screenshots, complexity detection and optional OCR.
 
 ## Decision
 
-- `liteparse 2.17` with `default-features = false` (no Tesseract) is the only
-  parser.
+- `liteparse` (2.17 at the time of this decision, currently 2.26) with
+  `default-features = false` is the only parser. Tesseract is compiled in only
+  for the explicit CLI OCR feature; see ADR-0014.
 - OCR is off by default. Low-text pages are rendered to PNG for the host agent.
 - `folisift-parse` exposes a `SourceParser` trait; production uses
   `LiteparseParser`.

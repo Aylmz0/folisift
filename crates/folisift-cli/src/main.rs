@@ -114,6 +114,9 @@ enum Command {
         /// HTTP OCR server URL; CLI-only, the MCP server stays network-free.
         #[arg(long, env = "FOLISIFT_OCR_SERVER_URL")]
         ocr_server_url: Option<String>,
+        /// Local Tesseract language(s), for example tur or tur+eng.
+        #[arg(long, default_value = "tur")]
+        ocr_language: String,
         /// Page range such as 1-5,10.
         #[arg(long)]
         pages: Option<String>,
@@ -1051,7 +1054,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let d2 = diagram_cmd::engine_info();
                     json!({"name": "d2", "ok": d2["ok"], "required": d2["required"], "detail": d2["detail"], "path": d2["path"], "version": d2["version"]})
                 },
-                ocr_check(),
+                ocr_check(workspace.root()),
             ];
             let ok = checks.iter().all(|check| check["ok"] == true);
             let value = json!({
@@ -1397,6 +1400,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             source,
             ocr,
             ocr_server_url,
+            ocr_language,
             pages,
             continue_on_page_error,
         } => {
@@ -1405,6 +1409,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &source,
                 ocr,
                 ocr_server_url.as_deref(),
+                &ocr_language,
                 pages.as_deref(),
                 continue_on_page_error,
             )
@@ -2376,16 +2381,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let path = folisift_parse::sidecar_path(&guide.dir, source_id, &digest);
                 if ocr {
                     let tessdata = tessdata_dir
-                        .or_else(|| {
-                            let local = workspace.root().join("data/tessdata");
-                            if local.is_dir() {
-                                Some(local)
-                            } else {
-                                std::env::var_os("HOME").map(|home| {
-                                    PathBuf::from(home).join(".local/lib/folisift/tessdata")
-                                })
-                            }
-                        })
+                        .or_else(|| folisift_parse::ocr::default_tessdata_dir(workspace.root()))
                         .ok_or("FOLISIFT_TESSDATA_DIR must point at verified tessdata")?;
                     let content_digest = std::fs::read(&guide.content)
                         .ok()
@@ -3106,49 +3102,48 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn ocr_check() -> Value {
+fn ocr_check(root: &std::path::Path) -> Value {
     let feature = cfg!(feature = "ocr-tesseract");
-    let binary = std::env::var_os("PATH")
-        .and_then(|path| {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join("tesseract"))
-                .find(|candidate| candidate.is_file())
+    let binary = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("tesseract"))
+            .find(|candidate| candidate.is_file())
+    });
+    let tessdata = folisift_parse::ocr::default_tessdata_dir(root);
+    let languages = ["tur", "eng"]
+        .into_iter()
+        .filter(|language| {
+            tessdata
+                .as_ref()
+                .is_some_and(|dir| dir.join(format!("{language}.traineddata")).is_file())
         })
-        .map(|path| path.display().to_string());
-    let tessdata = std::env::var_os("FOLISIFT_TESSDATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let local = PathBuf::from("data/tessdata");
-            if local.is_dir() {
-                Some(local)
-            } else {
-                std::env::var_os("HOME")
-                    .map(|home| PathBuf::from(home).join(".local/lib/folisift/tessdata"))
-            }
-        });
-    let tessdata_ok = tessdata
-        .as_ref()
-        .is_some_and(|dir| dir.join("tur.traineddata").is_file());
-    let available = feature && binary.is_some() && tessdata_ok;
-    let mode = if feature {
-        "local-tesseract-sidecar"
-    } else {
-        "disabled"
-    };
+        .collect::<Vec<_>>();
+    let tessdata_ok = !languages.is_empty();
+    // OCR is advisory and off by default (ADR-0014), so a missing OCR
+    // toolchain never fails `doctor`; `available` states whether explicit
+    // CLI OCR can run.
+    let available = feature && tessdata_ok;
     json!({
         "name": "ocr",
         "ok": true,
+        "required": false,
         "available": available,
-        "mode": mode,
+        "mode": if feature { "local-tesseract-sidecar" } else { "disabled" },
         "feature": feature,
-        "binary": binary,
+        "binary": binary.map(|path| path.display().to_string()),
+        "binary_required": false,
         "tessdata": tessdata.as_ref().map(|path| path.display().to_string()),
         "tessdata_ok": tessdata_ok,
+        "languages": languages,
         "server_url": false,
+        "network": false,
+        "download": false,
         "detail": if available {
-            "local Tesseract and verified Turkish tessdata are ready for explicit CLI OCR"
+            "compiled-in Tesseract and verified local tessdata are ready for explicit CLI OCR"
+        } else if feature {
+            "OCR compiled in but tessdata is missing; set FOLISIFT_TESSDATA_DIR to a verified local directory"
         } else {
-            "OCR unavailable: build with --features ocr-tesseract, install tesseract and bundle tur.traineddata"
+            "OCR unavailable: build with --features ocr-tesseract and provide verified local tessdata"
         },
     })
 }

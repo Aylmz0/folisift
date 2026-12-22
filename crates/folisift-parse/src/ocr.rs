@@ -15,58 +15,120 @@ use crate::pdfium;
 
 pub const OCR_SIDECAR_SCHEMA_VERSION: u32 = 1;
 pub const OCR_PREPROCESSING_VERSION: &str = "ocr-preprocess-v1";
-pub const OCR_RENDERER_VERSION: &str = "liteparse-2.17-viewport-v1";
-pub const OCR_PDFIUM_VERSION: &str = "liteparse-pdfium-1.13";
+pub const OCR_RENDERER_VERSION: &str = "liteparse-2.26-viewport-v1";
+pub const OCR_PDFIUM_VERSION: &str = "liteparse-pdfium-1.19";
 
-/// Verify a local, non-downloaded Tesseract installation.
-pub fn verify_ocr_environment(tessdata_path: &Path, language: &str) -> Result<Value> {
-    if language.is_empty() || !language.chars().all(|c| c.is_ascii_alphanumeric()) {
+/// Languages accepted by [`verify_ocr_environment`], split from `tur+eng`.
+pub fn parse_ocr_languages(language: &str) -> Result<Vec<&str>> {
+    let languages = language.split('+').collect::<Vec<_>>();
+    if languages.is_empty()
+        || languages
+            .iter()
+            .any(|code| code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric()))
+    {
         return Err(Error::OcrUnavailable {
             message: "invalid OCR language code".to_string(),
         });
     }
-    let traineddata = tessdata_path.join(format!("{language}.traineddata"));
-    if !traineddata.is_file() {
-        return Err(Error::OcrUnavailable {
-            message: format!(
-                "missing {}; bundle verified tessdata locally, no runtime download",
-                traineddata.display()
-            ),
-        });
+    Ok(languages)
+}
+
+/// Verify a local, non-downloaded Tesseract installation.
+///
+/// The engine is compiled into the binary through `tesseract-rs`; only the
+/// traineddata files must exist locally. An external `tesseract` executable is
+/// reported for diagnostics but is never required or run for OCR.
+pub fn verify_ocr_environment(tessdata_path: &Path, language: &str) -> Result<Value> {
+    let languages = parse_ocr_languages(language)?;
+    let mut traineddata = Vec::new();
+    for code in &languages {
+        let path = tessdata_path.join(format!("{code}.traineddata"));
+        if !path.is_file() {
+            return Err(Error::OcrUnavailable {
+                message: format!(
+                    "missing {}; bundle verified tessdata locally, no runtime download",
+                    path.display()
+                ),
+            });
+        }
+        traineddata.push(json!({
+            "language": code,
+            "path": path.display().to_string(),
+            "blake3": read_digest(&path)?,
+        }));
     }
-    let version = Command::new("tesseract")
-        .arg("--version")
-        .output()
-        .map_err(|error| Error::OcrUnavailable {
-            message: format!("local tesseract executable unavailable: {error}"),
-        })?;
-    if !version.status.success() {
-        return Err(Error::OcrUnavailable {
-            message: "local tesseract --version failed".to_string(),
-        });
-    }
-    let version_text = String::from_utf8_lossy(&version.stdout);
-    let engine_version = version_text
-        .lines()
-        .next()
-        .unwrap_or("unknown")
-        .trim()
-        .to_string();
-    let binary = find_binary("tesseract").unwrap_or_else(|| PathBuf::from("tesseract"));
-    let binary_hash = read_digest(&binary).unwrap_or_default();
-    let tessdata_hash = read_digest(&traineddata)?;
+    let binary = find_binary("tesseract");
+    let engine_version = binary
+        .as_ref()
+        .and_then(|binary| Command::new(binary).arg("--version").output().ok())
+        .filter(|output| output.status.success())
+        .and_then(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .next()
+                .map(|line| line.trim().to_string())
+        })
+        .unwrap_or_else(|| "tesseract-rs (compiled in)".to_string());
+    let binary_hash = binary
+        .as_ref()
+        .and_then(|binary| read_digest(binary).ok())
+        .unwrap_or_default();
     Ok(json!({
         "available": true,
         "engine": "tesseract",
         "engine_version": engine_version,
-        "engine_binary": binary.display().to_string(),
+        "engine_binary": binary.as_ref().map(|binary| binary.display().to_string()),
         "engine_binary_hash": binary_hash,
         "language": language,
+        "languages": languages,
         "tessdata_path": tessdata_path.display().to_string(),
-        "tessdata_hash": tessdata_hash,
+        "tessdata_hash": traineddata.first().and_then(|entry| entry["blake3"].as_str()).unwrap_or_default(),
+        "traineddata": traineddata,
         "network": false,
         "download": false,
     }))
+}
+
+/// First existing local tessdata directory, in precedence order.
+///
+/// `FOLISIFT_TESSDATA_DIR` wins, then the standard `TESSDATA_PREFIX`, then the
+/// workspace's `data/tessdata`, the installed sidecar data and finally the
+/// `tesseract-rs` build cache used by development builds. Nothing is ever
+/// downloaded.
+pub fn default_tessdata_dir(root: &Path) -> Option<PathBuf> {
+    // Explicit settings are authoritative even when they are wrong, so
+    // verification reports the missing file instead of silently using another
+    // directory.
+    if let Some(dir) = std::env::var_os("FOLISIFT_TESSDATA_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(prefix) = std::env::var_os("TESSDATA_PREFIX").map(PathBuf::from) {
+        return Some(if prefix.join("tessdata").is_dir() {
+            prefix.join("tessdata")
+        } else {
+            prefix
+        });
+    }
+    let from_home = |suffix: &str| {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join(suffix))
+    };
+    [root.join("data/tessdata")]
+        .into_iter()
+        .chain(from_home(".local/lib/folisift/tessdata"))
+        .chain(from_home(".tesseract-rs/tessdata"))
+        .find(|candidate| {
+            candidate.is_dir()
+                && std::fs::read_dir(candidate).is_ok_and(|entries| {
+                    entries.filter_map(std::result::Result::ok).any(|entry| {
+                        entry
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext == "traineddata")
+                    })
+                })
+        })
 }
 
 fn find_binary(name: &str) -> Option<PathBuf> {
@@ -172,7 +234,8 @@ pub async fn build_ocr_sidecar(
     let result = LiteParse::new(LiteParseConfig {
         ocr_enabled: true,
         ocr_language: language.to_string(),
-        dpi: dpi as f32,
+        ocr_backend: Some(liteparse::config::OcrBackend::Tesseract),
+        dpi: Some(dpi as f32),
         ocr_server_url: None,
         tessdata_path: Some(tessdata_path.display().to_string()),
         target_pages: pages.map(ToString::to_string),
@@ -326,6 +389,27 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let error = verify_ocr_environment(dir.path(), "../tur").expect_err("invalid");
         assert!(error.to_string().contains("invalid OCR language"));
+        for value in ["", "tur+", "+eng", "tur+../eng"] {
+            assert!(parse_ocr_languages(value).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn composite_languages_require_every_traineddata() {
+        assert_eq!(
+            parse_ocr_languages("tur+eng").expect("valid"),
+            vec!["tur", "eng"]
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("tur.traineddata"), b"tur").expect("write tur");
+        let error = verify_ocr_environment(dir.path(), "tur+eng").expect_err("missing eng");
+        assert!(error.to_string().contains("eng.traineddata"));
+        std::fs::write(dir.path().join("eng.traineddata"), b"eng").expect("write eng");
+        let value = verify_ocr_environment(dir.path(), "tur+eng").expect("local tessdata");
+        assert_eq!(value["available"], true);
+        assert_eq!(value["network"], false);
+        assert_eq!(value["download"], false);
+        assert_eq!(value["languages"], json!(["tur", "eng"]));
     }
 
     #[test]
