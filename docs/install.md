@@ -8,9 +8,17 @@ folisift doctor
 ```
 
 The installer downloads the latest Linux archive, verifies its SHA-256, and
-installs under `~/.local/lib/folisift` with a link at `~/.local/bin/folisift`.
-Set `FOLISIFT_PREFIX`, `FOLISIFT_VERSION` or `FOLISIFT_BASE_URL` to override
-the defaults. Add `~/.local/bin` to `PATH` if the installer asks.
+then verifies every bundled sidecar against the archive's `SIDECARS.sha256`
+before linking `~/.local/bin/folisift`. Set `FOLISIFT_PREFIX`,
+`FOLISIFT_VERSION` or `FOLISIFT_BASE_URL` to override the defaults. Add
+`~/.local/bin` to `PATH` if the installer asks.
+
+To install a local archive (air-gapped or release staging):
+
+```bash
+FOLISIFT_ARCHIVE=target/package/folisift-v0.27.0-linux-x86_64.tar.gz \
+FOLISIFT_PREFIX=/tmp/folisift-prefix ./scripts/install.sh
+```
 
 The archive contains:
 
@@ -19,6 +27,9 @@ folisift              # CLI and MCP server
 libpdfium.so          # source PDF/text extraction
 d2                    # pinned v0.12.0, authoring only
 models/               # int8 model2vec model for local semantic links
+tessdata/             # offline OCR assets (Turkish traineddata)
+SIDECARS.sha256       # per-file hashes for every bundled sidecar
+SIDECARS.txt          # resolved artifact names and versions
 LICENSE
 D2-LICENSE.txt
 THIRD_PARTY_NOTICES.md
@@ -29,16 +40,48 @@ templates/fonts/      # Inter and Noto fonts
 
 A normal user does not need Rust, Python, Node, Graphviz or a separate D2
 install. D2 is only used by `folisift diagram build`; `folisift build` embeds
-committed SVG assets. The model is bundled for `folisift links`; it is local
-inference only and the MCP server makes no network call.
+committed SVG assets. The model is bundled for `folisift links` and hybrid
+`search_source`; it is local inference only and the MCP server makes no
+network call.
 
 Manual archive verification:
 
 ```bash
-tar -xzf folisift-v0.24.0-linux-x86_64.tar.gz
-sha256sum -c folisift-v0.24.0-linux-x86_64.tar.gz.sha256
+tar -xzf folisift-v0.27.0-linux-x86_64.tar.gz
+sha256sum -c folisift-v0.27.0-linux-x86_64.tar.gz.sha256
+cd folisift-v0.27.0-linux-x86_64
+sha256sum -c --strict SIDECARS.sha256
 ./folisift doctor
 ```
+
+## Sidecar pins and manifests
+
+`scripts/package.sh` refuses to build a release archive unless every sidecar
+and its manifest is present and verified. Pins are read from the engine
+sources, never duplicated in the scripts:
+
+| Sidecar | Pin source | Verification manifest |
+|---|---|---|
+| `folisift` | `Cargo.toml` workspace version | archive `SIDECARS.sha256` |
+| `libpdfium.so` | `PDFIUM_VERSION` in `crates/folisift-parse/src/pdfium.rs` | `target/package/pdfium-<slug>.sha256` (written by `scripts/fetch-pdfium.sh`) |
+| `d2` | `D2_VERSION` in `crates/folisift-render/src/diagram.rs` | `target/package/d2-<version>.sha256` (written by `scripts/fetch-d2.sh`) |
+| `models/potion-multilingual-128M-int8` | `DEFAULT_MODEL` in `crates/folisift-links/src/lib.rs` | the model's own `manifest.json` |
+| `tessdata/tur.traineddata` | `FOLISIFT_OCR_LANG` (default `tur`) | `data/tessdata/tur.traineddata.sha256` |
+
+Populate the local artifacts once:
+
+```bash
+./scripts/fetch-d2.sh          # verifies the pinned D2 archive, records the binary hash
+./scripts/fetch-pdfium.sh      # verifies the pinned PDFium archive, records the library hash
+./scripts/prepare-model2vec.sh # downloads once, writes the model manifest
+# OCR: put a verified tur.traineddata in data/tessdata/ and record its hash:
+(cd data/tessdata && sha256sum tur.traineddata > tur.traineddata.sha256)
+```
+
+`make package` fails closed with a clear error when an artifact or manifest is
+missing; it never invents a hash. `make sidecar-check` exercises the manifest
+writer/verifier with fixtures, and `make package-check` verifies a built archive
+and runs `doctor` against its extracted sidecars.
 
 ## OpenCode MCP
 
@@ -147,9 +190,10 @@ make package
 # target/package/folisift-v<version>-linux-<arch>.tar.gz
 ```
 
-`make package` requires `FOLISIFT_D2` or a staged
-`target/package/d2-v0.12.0/bin/d2`. It also requires the int8 semantic model
-The model may live in the package sidecar, `~/.local/lib/folisift/models`,
+`make package` requires the pinned D2 binary (`FOLISIFT_D2` or
+`target/package/d2-<version>/bin/d2`), the pinned PDFium library, the int8
+semantic model and the offline OCR assets described above. The model may live
+in the package sidecar, `~/.local/lib/folisift/models`,
 `~/.local/share/folisift/models`, `$XDG_DATA_HOME/folisift/models`, the
 workspace, or `FOLISIFT_MODEL_DIR`. Generate the development copy with:
 

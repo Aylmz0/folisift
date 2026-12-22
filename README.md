@@ -17,7 +17,9 @@ Windows, and a source-available PolyForm Strict license.
 - Parses source PDFs once with LiteParse: pages, blocks, headings, tables,
   figures and bounding boxes.
 - Builds page-aware sections and reviews them locally with Turkish BM25 plus a
-  bundled multilingual static-embedding model.
+  bundled multilingual static-embedding model; `search_source` keeps
+  deterministic lexical ranking by default and offers opt-in hybrid
+  BM25 + Model2Vec ranking with an explicit fallback.
 - Writes a deterministic document graph: source → page → block → table cell /
   figure, plus heading and citation edges.
 - Renders Markdown guides to tagged A4 PDFs with linked tables of contents,
@@ -67,6 +69,9 @@ folisift              # CLI and MCP server
 libpdfium.so          # PDF text and page rendering
 d2                    # pinned v0.12.0, authoring only
 models/               # local int8 Model2Vec model
+tessdata/             # offline OCR assets
+SIDECARS.sha256       # per-file sidecar hashes
+SIDECARS.txt          # resolved artifact versions
 LICENSE
 THIRD_PARTY_NOTICES.md
 styles/               # built-in style packs
