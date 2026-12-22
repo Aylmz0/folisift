@@ -300,6 +300,27 @@ mod tests {
     }
 
     #[test]
+    fn rejects_foreign_object_and_remote_references() {
+        let path = Path::new("asset.svg");
+        let foreign = r#"<svg viewBox="0 0 10 10"><foreignObject width="10" height="10"><div>x</div></foreignObject></svg>"#;
+        assert!(sanitize_svg(foreign, path).is_err());
+        for svg in [
+            r#"<svg viewBox="0 0 10 10"><image src="https://icons.d2lang.com/a.svg"/></svg>"#,
+            r#"<svg viewBox="0 0 10 10"><use href="//example.com/a.svg"/></svg>"#,
+            r#"<svg viewBox="0 0 10 10"><image xlink:href="https://example.com/a.png"/></svg>"#,
+            r#"<svg viewBox="0 0 10 10"><rect fill="url(https://example.com/a.svg)"/></svg>"#,
+        ] {
+            assert!(sanitize_svg(svg, path).is_err(), "{svg}");
+        }
+    }
+
+    #[test]
+    fn accepts_embedded_data_uri_fonts() {
+        let svg = r#"<svg viewBox="0 0 10 10"><style>@font-face{src:url(data:font/woff2;base64,AAAA)}</style><text>x</text></svg>"#;
+        assert!(sanitize_svg(svg, Path::new("asset.svg")).is_ok());
+    }
+
+    #[test]
     fn ignores_image_syntax_inside_code_fences() {
         let root = tempfile::tempdir().expect("tempdir");
         let markdown = "```text\n![not an asset](missing.svg)\n```\n";

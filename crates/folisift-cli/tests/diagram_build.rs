@@ -137,7 +137,7 @@ fn d2_does_not_run_plugins_from_path() {
     use std::os::unix::fs::PermissionsExt;
 
     let Ok(d2) = std::env::var("FOLISIFT_D2") else {
-        eprintln!("skipping: set FOLISIFT_D2 to a d2 v0.9.0 binary");
+        eprintln!("skipping: set FOLISIFT_D2 to a d2 v0.12.0 binary");
         return;
     };
     let root = tempfile::tempdir().expect("tempdir");
@@ -185,7 +185,7 @@ fn d2_does_not_run_plugins_from_path() {
 #[test]
 fn builds_and_embeds_a_d2_diagram_without_d2_at_build_time() {
     let Ok(d2) = std::env::var("FOLISIFT_D2") else {
-        eprintln!("skipping: set FOLISIFT_D2 to a d2 v0.9.0 binary");
+        eprintln!("skipping: set FOLISIFT_D2 to a d2 v0.12.0 binary");
         return;
     };
     let root = tempfile::tempdir().expect("tempdir");
@@ -250,4 +250,65 @@ fn builds_and_embeds_a_d2_diagram_without_d2_at_build_time() {
         "{}",
         String::from_utf8_lossy(&failed.stderr)
     );
+}
+
+#[test]
+fn renders_a_standalone_spec_deterministically_without_a_guide_bundle() {
+    let Ok(d2) = std::env::var("FOLISIFT_D2") else {
+        eprintln!("skipping: set FOLISIFT_D2 to a d2 v0.12.0 binary");
+        return;
+    };
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(root.path().join("data")).expect("data");
+    std::fs::write(
+        root.path().join("data/standalone.json"),
+        r#"{
+          "schema_version": 3,
+          "id": "standalone",
+          "kind": "concept",
+          "title": "Standalone diagram",
+          "caption": "One queue feeds one package.",
+          "alt": "A queue node points at a package node.",
+          "source": "PD0, s. 1",
+          "direction": "right",
+          "layout": "tala",
+          "label_format": "markdown",
+          "spacing": {"pad": 30},
+          "nodes": [
+            {"id": "in", "label": "**Inbound**", "shape": "queue"},
+            {"id": "out", "label": "Outbound", "shape": "package"}
+          ],
+          "edges": [{"from": "in", "to": "out", "label": "drain"}]
+        }"#,
+    )
+    .expect("spec");
+    for out in ["output/first.svg", "output/second.svg"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_folisift"))
+            .args([
+                "diagram",
+                "render-spec",
+                "--spec",
+                "data/standalone.json",
+                "--out",
+                out,
+            ])
+            .env("FOLISIFT_D2", &d2)
+            .current_dir(root.path())
+            .output()
+            .expect("render-spec");
+        assert!(
+            output.status.success(),
+            "render-spec failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let first = std::fs::read_to_string(root.path().join("output/first.svg")).expect("first svg");
+    let second =
+        std::fs::read_to_string(root.path().join("output/second.svg")).expect("second svg");
+    assert_eq!(first, second, "render-spec is not deterministic");
+    assert!(first.contains("<svg"));
+    assert!(first.contains("role=\"img\""));
+    assert!(first.contains("<title"));
+    assert!(!first.contains("foreignObject"));
+    assert!(!first.contains("href=\"http"));
 }

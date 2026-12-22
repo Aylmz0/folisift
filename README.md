@@ -65,7 +65,7 @@ The archive contains:
 ```text
 folisift              # CLI and MCP server
 libpdfium.so          # PDF text and page rendering
-d2                    # pinned v0.9.0, authoring only
+d2                    # pinned v0.12.0, authoring only
 models/               # local int8 Model2Vec model
 LICENSE
 THIRD_PARTY_NOTICES.md
@@ -245,7 +245,7 @@ folisift mcp --root /path/to/workspace
 ## Develop from source
 
 Requirements: Rust 1.92+, `libpdfium.so` in the binary directory or
-`FOLISIFT_PDFIUM_DIR`, and D2 v0.9.0 only for diagram builds.
+`FOLISIFT_PDFIUM_DIR`, and D2 v0.12.0 only for diagram builds.
 
 ```bash
 cargo build --release

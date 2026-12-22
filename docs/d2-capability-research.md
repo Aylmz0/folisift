@@ -1,5 +1,10 @@
 # D2 v0.9.0 capability research for study guides
 
+> **Version note (2026-12-21).** Folisift now pins D2 `v0.12.0` (issue #5).
+> This note stays scoped to `v0.9.0`, the release it audited; the pipeline
+> decisions it records still stand. Newer capabilities are documented in
+> `docs/authoring.md` and `docs/diagram-rules.md`.
+
 - **Status:** Research note, not a decision record
 - **Date:** 2026-10-31
 - **Scope:** D2 v0.9.0 only, as pinned by Folisift

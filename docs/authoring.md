@@ -16,7 +16,7 @@ explains the layers.
 - Rust 1.92+
 - `cargo`
 - `libpdfium.so` next to the `folisift` binary, or `FOLISIFT_PDFIUM_DIR`
-- D2 v0.9.0 only for `folisift diagram build`; set `FOLISIFT_D2` or place
+- D2 v0.12.0 only for `folisift diagram build`; set `FOLISIFT_D2` or place
   `d2` next to the binary. Guide builds do not need D2.
 
 No Python, Poppler, WeasyPrint or system Typst installation is needed.
@@ -415,7 +415,7 @@ atomic term/definition rows.
 
 ### Diagrams
 
-The only diagram engine is **D2 v0.9.0**. It runs in the CLI authoring step;
+The only diagram engine is **D2 v0.12.0**. It runs in the CLI authoring step;
 the MCP server and guide build only read the generated SVG. D2 is discovered
 from `FOLISIFT_D2`, `PATH`, the binary's sibling `d2`, or
 `~/.local/lib/folisift/d2`; `doctor` prints the resolved path.
@@ -468,6 +468,30 @@ share before a build.
 `sketch=true` opts into D2 hand-drawn rendering. Keep it off for legal, medical
 and other formal guides unless the guide owner explicitly wants the experiment;
 the manifest records the flag so stale assets are rebuilt.
+
+`label_format` selects `plain` (default), `markdown` or `math`. Markdown and
+math labels use D2's native SVG text output; the sanitizer still rejects
+`foreignObject`, external `href`/`src` and remote icons, so a label that reaches
+the network fails the build. Math labels are MathJax notation, not full LaTeX:
+there are no automatic line breaks and `font-size` does not apply inside them.
+`spacing` forwards `pad` to every layout; `dagre_nodesep`/`dagre_edgesep` apply
+only to `layout: "dagre"` and `elk_node_between_layers`/
+`elk_edge_node_between_layers` only to `layout: "elk"`.
+
+Groups can nest with `parent` (at most three levels) and a group may set its own
+`direction` under TALA. Node shapes are the offline allowlist in `SHAPES`
+(rectangle, square, page, parallelogram, document, cylinder, queue, package,
+step, callout, stored_data, person, c4-person, diamond, oval, circle, hexagon,
+cloud).
+
+A standalone spec renders without scaffolding a guide bundle:
+
+```bash
+cargo run -p folisift-cli -- diagram render-spec --spec data/spec.json \
+  --out output/diagram.svg --palette warm-paper --fonts editorial
+```
+
+`render-spec` runs D2, so it stays CLI-only; MCP never exposes it.
 
 Build the assets with the CLI; D2 is not called from MCP or `build`:
 

@@ -522,6 +522,21 @@ enum DiagramCommand {
         #[arg(long)]
         guide: String,
     },
+    /// Render one standalone JSON spec to SVG (runs D2, no guide bundle).
+    RenderSpec {
+        /// Path to the diagram spec JSON, inside the workspace.
+        #[arg(long)]
+        spec: String,
+        /// Output SVG path under guides/, output/ or data/.
+        #[arg(long)]
+        out: String,
+        /// Palette id override for the diagram theme.
+        #[arg(long)]
+        palette: Option<String>,
+        /// Font pairing id override for the diagram theme.
+        #[arg(long)]
+        fonts: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -2913,6 +2928,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             DiagramCommand::Clean { guide } => {
                 let value = diagram_cmd::clean(&workspace, &guide)?;
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            }
+            DiagramCommand::RenderSpec {
+                spec,
+                out,
+                palette,
+                fonts,
+            } => {
+                let value = diagram_cmd::render_spec(
+                    &workspace,
+                    &spec,
+                    &out,
+                    palette.as_deref(),
+                    fonts.as_deref(),
+                )?;
                 println!("{}", serde_json::to_string_pretty(&value)?);
             }
         },

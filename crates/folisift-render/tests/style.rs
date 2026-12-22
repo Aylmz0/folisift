@@ -141,6 +141,8 @@ fn embeds_a_prebuilt_diagram_and_rejects_inline_blocks() {
         imports: Vec::new(),
         class_styles: std::collections::BTreeMap::new(),
         sketch: false,
+        label_format: None,
+        spacing: None,
         nodes: vec![
             Node {
                 id: "src".to_string(),

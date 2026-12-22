@@ -7,7 +7,7 @@ itself never runs a shell, D2 or a network request.
 ## Preconditions
 
 - `libpdfium` is available to the binary (`folisift doctor`).
-- D2 **v0.9.0** is available for `folisift diagram build`
+- D2 **v0.12.0** is available for `folisift diagram build`
   (`FOLISIFT_D2` or next to the binary).
 - The workspace has `sources/*.pdf` and a writable `guides/`.
 
@@ -46,6 +46,8 @@ Do not skip the build/audit gates. Do not lower a threshold to make a run pass.
 - 0–3 diagrams per chapter; one idea per diagram.
 - 1–12 nodes, max 20 edges, tree depth max 4; sequence 2–6 actors;
   class/ERD 1–6 types.
+- Shapes come from the offline allowlist; `label_format` stays `plain` unless a
+  short Markdown/math label is requested. Groups nest at most three levels.
 - The host writes `diagrams/<id>.json`; it never writes D2, SVG or Typst.
 - Every spec needs `title`, `caption`, `alt`, `source`.
 - Reference the spec in `guide.md` as:
@@ -66,6 +68,7 @@ Only these commands are needed in the production loop:
 folisift diagram build --guide <slug> --id <id>
 folisift diagram build --guide <slug> --all
 folisift diagram status --guide <slug>
+folisift diagram render-spec --spec <file.json> --out output/<name>.svg
 folisift build --guide <slug> --check
 folisift audit --pdf <output> --guide <slug> --expected-pages <n> --strict
 make type-check
@@ -79,7 +82,7 @@ directly. The Folisift CLI owns D2 and its version check.
 
 | Failure | Action |
 |---|---|
-| D2 missing/version mismatch | stop; install/pin v0.9.0 or set `FOLISIFT_D2` |
+| D2 missing/version mismatch | stop; install/pin v0.12.0 or set `FOLISIFT_D2` |
 | `diagram status` missing/stale | run the exact `diagram build` command |
 | diagram too wide/tall | split the spec; do not shrink below 6.5 pt |
 | coverage failure | fix the section; do not lower the threshold |
