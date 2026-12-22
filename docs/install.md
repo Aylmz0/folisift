@@ -122,7 +122,11 @@ cargo build -p folisift-cli --features ocr-tesseract
 
 `liteparse/tesseract` builds `tesseract-rs`; this target needs the native
 tesseract build toolchain. Keep the normal release/acceptance gate on the
-default feature set and run the OCR feature in its own CI job. For the CLI-only
+default feature set and run the OCR feature in its own CI job. Local OCR also
+needs traineddata on the host (`FOLISIFT_TESSDATA_DIR`, `TESSDATA_PREFIX`,
+`data/tessdata`, `~/.local/lib/folisift/tessdata` or the tesseract-rs build
+cache); nothing is downloaded at runtime. `doctor` reports the resolved
+directory, languages and `network:false`/`download:false`. For the CLI-only
 HTTP OCR server path:
 
 ```bash
@@ -130,9 +134,10 @@ folisift insights --source sources/scan.pdf --ocr \
   --ocr-server-url http://127.0.0.1:8080
 ```
 
-MCP `source_insights` never uses a server URL and never makes a network call;
-it reports `OCR_UNAVAILABLE` unless the binary was built with
-`ocr-tesseract`. `doctor` reports the mode and availability.
+MCP `source_insights` never runs OCR, uses no server URL and makes no network
+call; an explicit OCR request returns `OCR_UNAVAILABLE` with the CLI command as
+the next step. OCR sidecars written by the CLI are read back through
+`visual_read`.
 
 Put the PDFium sidecar next to the binary or set `FOLISIFT_PDFIUM_DIR`. For a
 development package:

@@ -44,6 +44,18 @@ directory at runtime; it is not linked into the Rust binary.
 The model is used only for local semantic similarity; it is not a generative
 model and makes no network calls after installation.
 
+## Tesseract OCR
+
+The optional CLI OCR feature (`--features ocr-tesseract`) compiles Tesseract
+and Leptonica into the `folisift` binary through `tesseract-rs`. OCR is never
+run by the MCP server and is off by default.
+
+- Tesseract: <https://github.com/tesseract-ocr/tesseract> (Apache-2.0)
+- Leptonica: <http://www.leptonica.org/> (BSD-2-Clause)
+- Rust bindings: <https://github.com/cafercangundogdu/tesseract-rs> (MIT)
+- Traineddata (not committed): <https://github.com/tesseract-ocr/tessdata_best>
+  (Apache-2.0), installed locally and verified by `folisift doctor`
+
 ## Embedded fonts
 
 The renderer embeds Noto Serif, Inter and Noto Sans Mono. The Noto families are

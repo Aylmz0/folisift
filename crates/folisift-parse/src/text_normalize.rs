@@ -21,6 +21,11 @@ pub struct GlyphIdentity {
     pub font_program_hash: Option<String>,
     pub font_resource: Option<String>,
     pub has_to_unicode: bool,
+    /// True when the source content stream itself carried this character code
+    /// for the glyph. Reviewed code mappings are only applied when it is set;
+    /// otherwise the program identity is still reported but the code is
+    /// PDFium's unverified view.
+    pub code_verified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,9 +120,14 @@ pub fn mapping_for(
     let Some(hash) = font_program_hash else {
         return (FontCodeResolution::Uncorrelated, None);
     };
-    let Some(entry) = REVIEWED_MAPPINGS.iter().find(|entry| {
-        entry.font_program_hash == hash && entry.char_code == char_code && entry.unicode == unicode
-    }) else {
+    // The mapping key is the embedded program plus the source character code
+    // (see the v6 remediation contract). PDFium's PUA Unicode value is only
+    // supporting evidence; the same code in one program is one glyph.
+    let Some(entry) = REVIEWED_MAPPINGS
+        .iter()
+        .filter(|entry| entry.font_program_hash == hash && entry.char_code == char_code)
+        .min_by_key(|entry| u32::from(entry.unicode != unicode))
+    else {
         return (FontCodeResolution::Unknown, None);
     };
     match entry.mapping {
@@ -161,6 +171,9 @@ pub fn normalize_text_with(
             .as_ref()
             .map_or(code_hint.unwrap_or(0), |identity| identity.char_code);
         if is_pua(character)
+            && identity
+                .as_ref()
+                .is_none_or(|identity| identity.code_verified)
             && let (FontCodeResolution::Mapped, Some(replacement)) =
                 mapping_for(hash, raw_code, character as u32)
         {
@@ -188,6 +201,7 @@ mod tests {
             font_program_hash: Some(hash.to_string()),
             font_resource: Some("F5".to_string()),
             has_to_unicode: true,
+            code_verified: true,
         }
     }
 
@@ -236,6 +250,24 @@ mod tests {
             });
             assert_eq!(normalized, expected);
         }
+    }
+
+    #[test]
+    fn mapping_key_is_program_and_code_not_pdfium_unicode() {
+        // PDFium's PUA scalar is evidence only: code 3 in the reviewed lambda
+        // program is the lambda glyph whatever PUA value accompanies it.
+        let text = normalize_text_with("\u{f0ae}", Some(&[3]), |_, _, _| {
+            Some(identity(LAMBDA_HASH, 0xF0AE, 3))
+        });
+        assert_eq!(text, "λ");
+    }
+
+    #[test]
+    fn unverified_code_keeps_program_marker_instead_of_applying_mapping() {
+        let mut unverified = identity(LAMBDA_HASH, 0xF06C, 3);
+        unverified.code_verified = false;
+        let text = normalize_text_with("\u{f06c}", Some(&[3]), |_, _, _| Some(unverified.clone()));
+        assert_eq!(text, format!("[PUA U+F06C; font-program={LAMBDA_HASH}]"));
     }
 
     #[test]

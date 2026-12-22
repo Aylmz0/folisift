@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-ocr-tesseract = ["folisift-parse/ocr-tesseract", "folisift-mcp/ocr-tesseract"]
+ocr-tesseract = ["folisift-parse/ocr-tesseract"]
 
 [dependencies]
 blake3.workspace = true

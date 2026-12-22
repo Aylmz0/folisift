@@ -83,19 +83,44 @@ pub fn visual_evidence_report(pages: &[Value], total_pages: usize) -> Value {
     })
 }
 
+/// Folisift-owned summary of LiteParse's document metadata. It never carries
+/// the raw XMP packet; consumers that need it read the source with the CLI.
+fn document_metadata_summary(meta: Option<&liteparse::types::DocumentMetadata>) -> Value {
+    let Some(meta) = meta else {
+        return Value::Null;
+    };
+    json!({
+        "creation_date": meta.creation_date.as_deref(),
+        "mod_date": meta.mod_date.as_deref(),
+        "file_version": meta.file_version,
+        "is_encrypted": meta.is_encrypted,
+        "security_handler_revision": meta.security_handler_revision,
+        "permissions": meta.permissions,
+        "eof_section_count": meta.eof_section_count,
+        "startxref_count": meta.startxref_count,
+        "trailer_id_pair_differs": meta.trailer_id_pair_differs,
+        "raw_file_size": meta.raw_file_size,
+        "xmp_bytes": meta.xmp.as_ref().map(String::len),
+        "xmp_truncated": meta.xmp_truncated,
+        "signature_count": meta.signature_count,
+        "signature_byte_range_reaches_eof": meta.signature_byte_range_reaches_eof,
+    })
+}
+
 pub async fn extract_insights(
     path: &Path,
     ocr: bool,
     target_pages: Option<&str>,
     continue_on_page_error: bool,
 ) -> Result<Value> {
-    extract_insights_with(path, ocr, None, target_pages, continue_on_page_error).await
+    extract_insights_with(path, ocr, None, "tur", target_pages, continue_on_page_error).await
 }
 
 pub async fn extract_insights_with(
     path: &Path,
     ocr: bool,
     ocr_server_url: Option<&str>,
+    ocr_language: &str,
     target_pages: Option<&str>,
     continue_on_page_error: bool,
 ) -> Result<Value> {
@@ -104,6 +129,20 @@ pub async fn extract_insights_with(
             message: "build with `--features ocr-tesseract` or pass `--ocr-server-url` in the CLI; the MCP server stays network-free".to_string(),
         });
     }
+    // LiteParse's Tesseract engine downloads missing traineddata. Resolve and
+    // verify a local directory first so an explicit OCR request can never
+    // trigger a runtime download.
+    let local_tessdata = if ocr && ocr_server_url.is_none() {
+        let tessdata = crate::ocr::default_tessdata_dir(Path::new(".")).ok_or_else(|| {
+            Error::OcrUnavailable {
+                message: "no local tessdata directory; set FOLISIFT_TESSDATA_DIR".to_string(),
+            }
+        })?;
+        crate::ocr::verify_ocr_environment(&tessdata, ocr_language)?;
+        Some(tessdata)
+    } else {
+        None
+    };
     pdfium::init(None)?;
     let path_text = path.to_str().ok_or_else(|| Error::Parse {
         path: path.to_path_buf(),
@@ -111,7 +150,10 @@ pub async fn extract_insights_with(
     })?;
     let result = LiteParse::new(LiteParseConfig {
         ocr_enabled: ocr,
+        ocr_language: ocr_language.to_string(),
+        ocr_backend: Some(liteparse::config::OcrBackend::Tesseract),
         ocr_server_url: ocr_server_url.map(ToString::to_string),
+        tessdata_path: local_tessdata.map(|path| path.display().to_string()),
         target_pages: target_pages.map(ToString::to_string),
         continue_on_page_error,
         output_format: OutputFormat::Json,
@@ -119,6 +161,10 @@ pub async fn extract_insights_with(
         extract_form_fields: true,
         extract_structure_tree: true,
         extract_vector_graphics: true,
+        extract_content_bounds: true,
+        extract_document_metadata: true,
+        extract_xfa_packets: true,
+        preserve_very_small_text: true,
         extract_text_metadata: true,
         include_complexity: true,
         quiet: true,
@@ -146,10 +192,12 @@ pub async fn extract_insights_with(
                 "page": page.page_number,
                 "label": page.page_label,
                 "chars": page.text.chars().count(),
+                "content_bounds": page.content_bounds,
                 "annotations": annotations,
                 "form_fields": form_fields,
                 "complexity": page.complexity,
                 "structure_nodes": page.struct_nodes.len(),
+                "structure_roles": page.struct_nodes.iter().map(|node| node.role.as_str()).collect::<Vec<_>>(),
                 "image_refs": page.image_refs.len(),
                 "image_refs_detail": page.image_refs.iter().map(|image| json!({
                     "id": image.id,
@@ -168,6 +216,8 @@ pub async fn extract_insights_with(
                 })).collect::<Vec<_>>(),
                 "figures": page.figures.len(),
                 "vector_graphics": page.vector_graphics.as_ref().map_or(0, |graphics| graphics.shapes.len() + graphics.lines.len()),
+                "vector_shapes": page.vector_graphics.as_ref().map_or(0, |graphics| graphics.shapes.len()),
+                "vector_lines": page.vector_graphics.as_ref().map_or(0, |graphics| graphics.lines.len()),
             })
         })
         .collect::<Vec<_>>();
@@ -205,6 +255,12 @@ pub async fn extract_insights_with(
         "annotations_total": annotations_total,
         "form_fields_total": form_fields_total,
         "form_type": result.form_type,
+        "doc_meta": document_metadata_summary(result.doc_meta.as_ref()),
+        "xfa_packets": result.xfa_packets.as_ref().map(|packets| packets.iter().map(|packet| json!({
+            "index": packet.index,
+            "name": packet.name,
+            "content_length": packet.content_length,
+        })).collect::<Vec<_>>()),
         "page_errors": result.page_errors,
         "pages": pages,
         "visual_evidence": visual_evidence,
@@ -228,10 +284,32 @@ pub async fn extract_insights_with(
     }))
 }
 
-#[cfg(all(test, not(feature = "ocr-tesseract")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn metadata_summary_is_absent_without_liteparse_metadata() {
+        assert_eq!(document_metadata_summary(None), Value::Null);
+    }
+
+    #[tokio::test]
+    async fn reports_structural_depth_for_the_fixture() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/pdf/blocks.pdf");
+        let value = extract_insights(&path, false, None, false)
+            .await
+            .expect("insights");
+        assert!(value["doc_meta"].is_object());
+        assert!(value["xfa_packets"].is_array());
+        let page = &value["pages"][0];
+        assert!(page.get("content_bounds").is_some());
+        assert!(page["structure_roles"].is_array());
+        assert!(page.get("vector_shapes").is_some());
+        assert!(page.get("vector_lines").is_some());
+    }
+
+    #[cfg(not(feature = "ocr-tesseract"))]
     #[tokio::test]
     async fn ocr_without_feature_or_server_is_structured() {
         let error = extract_insights(Path::new("missing.pdf"), true, None, false)

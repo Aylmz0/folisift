@@ -203,6 +203,11 @@ The portable binary has OCR disabled. Build with
 `insights --ocr --ocr-server-url <url>` path. MCP stays network-free and
 returns `OCR_UNAVAILABLE` with the exact next step when the feature is absent.
 
+Local OCR reads traineddata from `FOLISIFT_TESSDATA_DIR`, `TESSDATA_PREFIX`,
+`data/tessdata`, `~/.local/lib/folisift/tessdata` or the tesseract-rs build
+cache; nothing is downloaded at runtime. `folisift doctor` reports the resolved
+directory, the languages found and `network:false`/`download:false`.
+
 Run `make feedback-v2` for the external A-V2 matrix (A-V2-01…18),
 `make feedback-v3` for visual/chart A-V3, and `make feedback-v4` for the final
 contract A-V4 checks.

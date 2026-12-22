@@ -113,7 +113,7 @@ pub async fn render_pages(
     let parser = LiteParse::new(LiteParseConfig {
         ocr_enabled: false,
         quiet: true,
-        dpi: dpi.unwrap_or(150.0).clamp(72.0, 200.0),
+        dpi: Some(dpi.unwrap_or(150.0).clamp(72.0, 200.0)),
         ..Default::default()
     });
     let source_text = source.to_str().ok_or_else(|| Error::Parse {

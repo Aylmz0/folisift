@@ -245,7 +245,7 @@ pub async fn render_crop(
     let parser = LiteParse::new(LiteParseConfig {
         ocr_enabled: false,
         quiet: true,
-        dpi,
+        dpi: Some(dpi),
         ..Default::default()
     });
     let shots = parser

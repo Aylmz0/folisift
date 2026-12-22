@@ -49,6 +49,7 @@ impl LiteparseParser {
             ocr_enabled: false,
             output_format: OutputFormat::Json,
             extract_blocks: true,
+            extract_content_bounds: true,
             extract_text_metadata: true,
             quiet: true,
             max_pages: 10_000,
@@ -494,6 +495,10 @@ mod tests {
         assert_eq!(layout.page_count, 2);
         assert_eq!(layout.pages.len(), 2);
         assert_eq!(layout.pages[0].page, 1);
+        assert!(
+            layout.pages[0].content_bounds.is_some(),
+            "content bounds are enabled for the analysis engine"
+        );
         assert!(
             layout.pages[0]
                 .blocks

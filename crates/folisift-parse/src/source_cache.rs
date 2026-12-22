@@ -10,7 +10,7 @@ use crate::text_normalize::{FONT_MAPPING_CORPUS_VERSION, TEXT_NORMALIZATION_VERS
 
 const CACHE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CACHE_SCHEMA_VERSION: u32 = 2;
-pub const LITEPARSE_VERSION: &str = "2.17";
+pub const LITEPARSE_VERSION: &str = "2.26";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageText {

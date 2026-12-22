@@ -2462,12 +2462,7 @@ impl FolisiftServer {
             }
         }
         let d2 = d2_available();
-        let ocr_feature = cfg!(feature = "ocr-tesseract");
-        let ocr_binary = std::env::var_os("PATH").and_then(|path| {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join("tesseract"))
-                .find(|candidate| candidate.is_file())
-        });
+
         Json(json!({
             "ok": invalid == 0
                 && style_issues.is_empty()
@@ -2494,16 +2489,14 @@ impl FolisiftServer {
                 {
                     "name": "ocr",
                     "ok": true,
-                    "available": ocr_feature,
-                    "mode": if ocr_feature { "tesseract" } else { "disabled" },
-                    "feature": ocr_feature,
-                    "binary": ocr_binary.map(|path| path.display().to_string()),
+                    "available": false,
+                    "sidecar_reading": true,
+                    "mode": "read-only-sidecar",
+                    "execution": false,
+                    "network": false,
+                    "download": false,
                     "required": false,
-                    "detail": if ocr_feature {
-                        "tesseract feature enabled; OCR remains opt-in"
-                    } else {
-                        "OCR unavailable in this build; rebuild with `--features ocr-tesseract`"
-                    }
+                    "detail": "MCP reads existing local OCR sidecars only; OCR execution is CLI-only"
                 },
             ],
         }))
